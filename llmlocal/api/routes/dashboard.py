@@ -39,6 +39,27 @@ def p02_price_trends(competitor_id: int, db: Session = Depends(get_db)):
     return competitor_price_trends(db, competitor_id)
 
 
+@router.get("/trends/reviews")
+def trends_reviews(
+    competitor_id: int | None = None,
+    product_id: int | None = None,
+    days: int = 90,
+    db: Session = Depends(get_db),
+):
+    """评论数 / 评分趋势（review_snapshots 按日归并）。"""
+    from app.services.trends import review_trends
+
+    return review_trends(db, competitor_id=competitor_id, product_id=product_id, days=days)
+
+
+@router.get("/trends/ads")
+def trends_ads(competitor_id: int | None = None, days: int = 90, db: Session = Depends(get_db)):
+    """广告在投 / 新增趋势（ad_snapshots 按日归并）。"""
+    from app.services.trends import ad_trends
+
+    return ad_trends(db, competitor_id=competitor_id, days=days)
+
+
 @router.get("/p03/products")
 def p03(competitor_id: int | None = None, store_id: int | None = None, db: Session = Depends(get_db)):
     return svc.p03_products(db, competitor_id=competitor_id, store_id=store_id)

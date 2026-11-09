@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -13,6 +14,24 @@ from app.config import get_config
 
 class LLMUnavailable(Exception):
     """Ollama 不可用 / 未拉取模型。"""
+
+
+_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1", "0.0.0.0"}
+
+
+def is_loopback_url(url: str) -> bool:
+    """判断是否本机地址：系统代理常不遵守 localhost 例外，回环请求必须绕开代理。"""
+    host = (urlparse(url or "").hostname or "").strip("[]").lower()
+    return host in _LOOPBACK_HOSTS or host.startswith("127.")
+
+
+def httpx_client_for(url: str, timeout: float) -> httpx.Client:
+    """按目标地址建客户端：本机服务禁用环境代理，远程服务保留代理能力。"""
+    return httpx.Client(timeout=timeout, trust_env=not is_loopback_url(url))
+
+
+def httpx_async_client_for(url: str, timeout: httpx.Timeout) -> httpx.AsyncClient:
+    return httpx.AsyncClient(timeout=timeout, trust_env=not is_loopback_url(url))
 
 
 def _extract_json(text: str) -> dict[str, Any] | list[Any] | None:
@@ -53,7 +72,7 @@ class OllamaClient:
 
     def available(self) -> bool:
         try:
-            with httpx.Client(timeout=8) as client:
+            with httpx_client_for(self.base_url, 8) as client:
                 resp = client.get(f"{self.base_url}/api/tags")
                 return resp.status_code == 200
         except httpx.HTTPError:
@@ -61,7 +80,7 @@ class OllamaClient:
 
     def models(self) -> list[str]:
         try:
-            with httpx.Client(timeout=8) as client:
+            with httpx_client_for(self.base_url, 8) as client:
                 resp = client.get(f"{self.base_url}/api/tags")
                 resp.raise_for_status()
                 return [m["name"] for m in resp.json().get("models", [])]
@@ -77,7 +96,7 @@ class OllamaClient:
         if json_schema:
             payload["format"] = json_schema
         try:
-            with httpx.Client(timeout=self.timeout) as client:
+            with httpx_client_for(self.base_url, self.timeout) as client:
                 resp = client.post(f"{self.base_url}/api/chat", json=payload)
                 resp.raise_for_status()
                 return resp.json().get("message", {}).get("content", "")
@@ -102,7 +121,7 @@ class OllamaClient:
         # 优先新接口 /api/embed，旧接口 /api/embeddings 兜底
         for path, payload_key in (("/api/embed", "embeddings"), ("/api/embeddings", "embeddings")):
             try:
-                with httpx.Client(timeout=self.timeout) as client:
+                with httpx_client_for(self.base_url, self.timeout) as client:
                     resp = client.post(f"{self.base_url}{path}", json={"model": self.embed_model, "input": texts})
                     if resp.status_code != 200:
                         continue

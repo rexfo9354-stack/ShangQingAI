@@ -168,6 +168,9 @@ def _startup() -> None:
         from app.services.backup import start_backup_scheduler
 
         start_backup_scheduler()
+        from app.services.scheduler import start_inprocess_jobs
+
+        start_inprocess_jobs()
     else:
         logging.getLogger(__name__).info(
             "IN_PROCESS_SCHEDULER=false：进程内调度/备份关闭，交由独立 scheduler 容器（防 api+scheduler 双跑）"
@@ -178,9 +181,11 @@ def _startup() -> None:
 def _shutdown() -> None:
     from app.services.backup import stop_backup_scheduler
     from app.services.price_monitor import stop_price_monitor_scheduler
+    from app.services.scheduler import stop_inprocess_jobs
 
     stop_price_monitor_scheduler()
     stop_backup_scheduler()
+    stop_inprocess_jobs()
 
 
 @app.get("/api/health")

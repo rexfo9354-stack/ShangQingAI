@@ -116,11 +116,16 @@ def _cosine(a: list[float], b: list[float]) -> float:
 def _ensure_for(db: Session, model_cls, kind: str, model: str, text_fn, limit: int) -> int:
     if limit <= 0:
         return 0
-    existing = set(db.scalars(
-        select(Embedding.entity_id).where(Embedding.entity_type == kind, Embedding.model == model)
-    ).all())
-    rows = db.scalars(select(model_cls).order_by(model_cls.id.desc()).limit(limit * 3)).all()
-    todo = [r for r in rows if r.id not in existing][:limit]
+    # 反连接取「尚无该模型向量」的行：按 id 正序推进，保证全量补建不因窗口固定而停滞
+    embedded_ids = select(Embedding.entity_id).where(
+        Embedding.entity_type == kind, Embedding.model == model
+    )
+    todo = db.scalars(
+        select(model_cls)
+        .where(model_cls.id.not_in(embedded_ids))
+        .order_by(model_cls.id)
+        .limit(limit)
+    ).all()
     if not todo:
         return 0
     vectors = get_llm().embed([text_fn(r) for r in todo])

@@ -8,6 +8,7 @@ from typing import Any, AsyncIterator
 import httpx
 
 from app.config import get_config
+from app.llm.ollama_client import httpx_async_client_for, httpx_client_for
 
 OLLAMA_LIBRARY_URL = "https://ollama.com/library"
 
@@ -58,7 +59,7 @@ def library_catalog() -> dict[str, Any]:
 def check_status() -> dict[str, Any]:
     cfg = get_config()
     try:
-        with httpx.Client(timeout=8) as client:
+        with httpx_client_for(cfg.ollama_url, 8) as client:
             tags_resp = client.get(f"{cfg.ollama_url}/api/tags")
             tags_resp.raise_for_status()
             models = [m.get("name", "") for m in tags_resp.json().get("models", []) if m.get("name")]
@@ -104,7 +105,7 @@ def load_model(model: str) -> dict[str, Any]:
         "options": {"num_predict": 1},
     }
     try:
-        with httpx.Client(timeout=cfg.ollama_timeout) as client:
+        with httpx_client_for(cfg.ollama_url, cfg.ollama_timeout) as client:
             resp = client.post(f"{cfg.ollama_url}/api/chat", json=payload)
             resp.raise_for_status()
             set_active_model(model)
@@ -121,7 +122,7 @@ def unload_model(model: str) -> dict[str, Any]:
 
     payload = {"model": model, "prompt": "", "stream": False, "keep_alive": 0}
     try:
-        with httpx.Client(timeout=cfg.ollama_timeout) as client:
+        with httpx_client_for(cfg.ollama_url, cfg.ollama_timeout) as client:
             resp = client.post(f"{cfg.ollama_url}/api/generate", json=payload)
             resp.raise_for_status()
             return {"ok": True, "model": model, "unloaded": True}
@@ -136,7 +137,7 @@ def delete_model(model: str) -> dict[str, Any]:
         return {"ok": False, "error": "模型名不能为空"}
 
     try:
-        with httpx.Client(timeout=120.0) as client:
+        with httpx_client_for(cfg.ollama_url, 120.0) as client:
             resp = client.request("DELETE", f"{cfg.ollama_url}/api/delete", json={"name": model})
             resp.raise_for_status()
             return {"ok": True, "model": model, "deleted": True}
@@ -153,7 +154,7 @@ async def iter_pull(model: str) -> AsyncIterator[str]:
 
     timeout = httpx.Timeout(connect=10.0, read=None, write=30.0, pool=10.0)
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with httpx_async_client_for(cfg.ollama_url, timeout) as client:
             async with client.stream(
                 "POST",
                 f"{cfg.ollama_url}/api/pull",

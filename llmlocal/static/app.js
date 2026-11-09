@@ -63,7 +63,7 @@ const Main = {
         <el-menu-item index="p07"><el-icon><Bell/></el-icon>竞品监控事件</el-menu-item>
         <el-menu-item index="p08"><el-icon><Aim/></el-icon>用户需求中心</el-menu-item>
         <el-menu-item index="p09"><el-icon><TrendCharts/></el-icon>商业机会中心</el-menu-item>
-        <el-menu-item index="p13"><el-icon><Histogram/></el-icon>价格趋势</el-menu-item>
+        <el-menu-item index="p13"><el-icon><Histogram/></el-icon>趋势分析</el-menu-item>
         <el-menu-item index="p06"><el-icon><Document/></el-icon>AI 市场报告</el-menu-item>
         <el-menu-item index="p10"><el-icon><Monitor/></el-icon>SaaS 情报</el-menu-item>
         <el-menu-item index="p11"><el-icon><Platform/></el-icon>App / 插件市场</el-menu-item>
@@ -803,6 +803,40 @@ const P09 = {
     const form = reactive({ expected_units: null, selling_price: null, unit_cost_ratio: null, ad_cost_per_unit: null });
     const runs = ref([]);
     const runDetail = ref(null);
+    // §5.8 验证实验：列表 / 新建 / 结果回填
+    const experiments = ref([]);
+    const expForm = reactive({ hypothesis: '', metric: '', target_value: null, notes: '' });
+    const finishForm = reactive({ id: null, actual_value: null, result: 'passed', notes: '' });
+    const loadExperiments = () => {
+      if (!detail.value) return;
+      api.get(`/api/opportunities/${detail.value.id}/experiments`)
+        .then((d) => (experiments.value = d.items || [])).catch(() => (experiments.value = []));
+    };
+    const addExperiment = () => {
+      if (!detail.value || !expForm.hypothesis.trim()) return ElMessage.warning('请填写验证假设');
+      const payload = { hypothesis: expForm.hypothesis, metric: expForm.metric, notes: expForm.notes };
+      if (expForm.target_value !== null && expForm.target_value !== '') payload.target_value = Number(expForm.target_value);
+      api.post(`/api/opportunities/${detail.value.id}/experiments`, payload).then(() => {
+        ElMessage.success('已新建验证实验');
+        expForm.hypothesis = ''; expForm.metric = ''; expForm.target_value = null; expForm.notes = '';
+        loadExperiments();
+      }).catch(() => ElMessage.error('新建失败'));
+    };
+    const openFinish = (row) => Object.assign(finishForm, {
+      id: row.id, actual_value: row.actual_value,
+      result: row.result === 'running' ? 'passed' : row.result, notes: row.notes || '',
+    });
+    const finishExperiment = () => {
+      if (!finishForm.id) return;
+      const payload = { result: finishForm.result, notes: finishForm.notes || null };
+      if (finishForm.actual_value !== null && finishForm.actual_value !== '') payload.actual_value = Number(finishForm.actual_value);
+      api.post(`/api/experiments/${finishForm.id}/finish`, payload).then(() => {
+        ElMessage.success('实验结果已回填');
+        finishForm.id = null;
+        loadExperiments();
+      }).catch(() => ElMessage.error('回填失败'));
+    };
+    const resultTag = (r) => (r === 'passed' ? 'success' : r === 'failed' ? 'danger' : r === 'running' ? 'warning' : 'info');
 
     const loadRuns = (status = 'pending_approval') => api.get('/api/workflows/runs' + (status ? '?status=' + status : '')).then((d) => (runs.value = d.items)).catch(() => {});
     const openRun = (row) => api.get('/api/workflows/runs/' + row.id).then((d) => (runDetail.value = d)).catch(() => {});
@@ -835,6 +869,7 @@ const P09 = {
         form.selling_price = a.selling_price ?? null;
         form.unit_cost_ratio = a.unit_cost_ratio ?? null;
         form.ad_cost_per_unit = a.ad_cost_per_unit ?? null;
+        loadExperiments();
       });
     };
     const setStatus = (row, status) => api.post(`/api/opportunities/${row.id}/review`, { status })
@@ -855,7 +890,9 @@ const P09 = {
     const scoreColor = (v) => (v >= 70 ? '#3fb950' : v >= 50 ? '#d29922' : '#8b97a8');
     const pct = (v) => Math.round((v || 0) * 100);
     onMounted(() => { loadItems(); loadRuns(); });
-    return { items, loading, detail, drawer, report, form, runs, runDetail, loadItems, loadRuns, openRun, startRun, decideRun, generate, openDetail, setStatus, loadReport, evaluate, scoreColor, pct };
+    return { items, loading, detail, drawer, report, form, runs, runDetail, experiments, expForm, finishForm,
+      loadItems, loadRuns, openRun, startRun, decideRun, generate, openDetail, setStatus, loadReport, evaluate,
+      loadExperiments, addExperiment, openFinish, finishExperiment, resultTag, scoreColor, pct };
   },
   template: `
   <div>
@@ -983,6 +1020,40 @@ const P09 = {
           <el-table-column label="观测时间" width="120"><template #default="{row}"><span class="muted">{{ (row.observed_at||'').slice(0,10) }}</span></template></el-table-column>
           <el-table-column label="可信度" width="80"><template #default="{row}">{{ row.confidence ?? '—' }}</template></el-table-column>
         </el-table>
+
+        <h4>验证实验（{{ experiments.length }} 个 · §5.8）</h4>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+          <el-input v-model="expForm.hypothesis" size="small" placeholder="验证假设（必填）" style="width:240px"/>
+          <el-input v-model="expForm.metric" size="small" placeholder="指标名（如转化率）" style="width:160px"/>
+          <el-input-number v-model="expForm.target_value" :min="0" :step="1" size="small" placeholder="目标值"/>
+          <el-button size="small" type="primary" @click="addExperiment">新建实验</el-button>
+        </div>
+        <el-table :data="experiments" size="small" max-height="220">
+          <el-table-column prop="hypothesis" label="假设" min-width="180" show-overflow-tooltip/>
+          <el-table-column prop="metric" label="指标" width="110"/>
+          <el-table-column label="目标/实测" width="120"><template #default="{row}">{{ row.target_value ?? '—' }} / {{ row.actual_value ?? '—' }}</template></el-table-column>
+          <el-table-column label="结果" width="100"><template #default="{row}">
+            <el-tag size="small" :type="resultTag(row.result)">{{ row.result }}</el-tag>
+          </template></el-table-column>
+          <el-table-column label="回填" width="80"><template #default="{row}">
+            <el-button size="small" text @click="openFinish(row)">回填</el-button>
+          </template></el-table-column>
+        </el-table>
+        <div v-if="finishForm.id" class="panel" style="margin-top:8px">
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            <b>回填实验 #{{ finishForm.id }}</b>
+            <el-input-number v-model="finishForm.actual_value" :min="0" :step="1" size="small" placeholder="实测值"/>
+            <el-select v-model="finishForm.result" size="small" style="width:130px">
+              <el-option label="passed" value="passed"/>
+              <el-option label="failed" value="failed"/>
+              <el-option label="inconclusive" value="inconclusive"/>
+            </el-select>
+            <el-input v-model="finishForm.notes" size="small" placeholder="备注" style="width:200px"/>
+            <el-button size="small" type="primary" @click="finishExperiment">提交结果</el-button>
+            <el-button size="small" text @click="finishForm.id = null">取消</el-button>
+          </div>
+        </div>
+        <div v-else class="muted">点表格「回填」录入实测值并选择 passed / failed / inconclusive。</div>
 
         <div style="margin-top:10px">
           <el-button size="small" @click="loadReport">生成机会报告（§5.7 12 段）</el-button>
@@ -1614,7 +1685,11 @@ const P13 = {
   setup() {
     const competitors = ref([]);
     const cid = ref(null);
+    const tab = ref('price');
+    const days = ref(90);
     const data = ref(null);
+    const review = ref(null);
+    const ads = ref(null);
     const loading = ref(false);
     const selId = ref(null);
 
@@ -1627,6 +1702,26 @@ const P13 = {
       } catch { data.value = null; }
       finally { loading.value = false; }
     };
+
+    const loadReview = async () => {
+      if (!cid.value) { review.value = null; return; }
+      loading.value = true;
+      try {
+        review.value = await api.get(`/api/trends/reviews?competitor_id=${cid.value}&days=${days.value}`);
+      } catch { review.value = null; }
+      finally { loading.value = false; }
+    };
+
+    const loadAds = async () => {
+      if (!cid.value) { ads.value = null; return; }
+      loading.value = true;
+      try {
+        ads.value = await api.get(`/api/trends/ads?competitor_id=${cid.value}&days=${days.value}`);
+      } catch { ads.value = null; }
+      finally { loading.value = false; }
+    };
+
+    const loadTrend = () => (tab.value === 'price' ? load() : tab.value === 'reviews' ? loadReview() : loadAds());
 
     const sel = computed(() => ((data.value && data.value.products) || []).find((p) => p.id === selId.value) || null);
 
@@ -1653,58 +1748,152 @@ const P13 = {
       return { W, H, padX, padY, pts, x, y, line, cmpLine, grid, first: pts[0], last: pts[pts.length - 1] };
     });
 
+    // 评论 / 广告趋势：复用同一折线绘制（多序列共用 Y 轴）
+    const buildSeriesChart = (rows, keys) => {
+      rows = (rows || []).filter((r) => r.date && keys.some((k) => r[k] != null));
+      if (!rows.length) return null;
+      const W = 620, H = 240, padX = 50, padY = 22;
+      const vals = rows.flatMap((r) => keys.map((k) => r[k]).filter((v) => v != null));
+      let min = Math.min(...vals), max = Math.max(...vals);
+      if (min === max) { min -= 1; max += 1; }
+      const fmt = (v) => (Math.abs(v) >= 1000 ? Math.round(v) : Math.round(v * 100) / 100);
+      const t0 = Date.parse(rows[0].date), t1 = Date.parse(rows[rows.length - 1].date), tspan = t1 - t0 || 1;
+      const x = (t) => padX + ((W - padX * 2) * (t - t0)) / tspan;
+      const y = (v) => H - padY - ((H - padY * 2) * (v - min)) / (max - min);
+      const lines = {};
+      for (const k of keys) {
+        const pts = rows.filter((r) => r[k] != null).map((r) => ({ t: Date.parse(r.date), v: r[k] }));
+        lines[k] = pts.length
+          ? pts.map((p, i) => `${i ? 'L' : 'M'}${x(p.t).toFixed(1)},${y(p.v).toFixed(1)}`).join(' ')
+          : null;
+      }
+      const pts = rows.map((r) => ({ ...r, t: Date.parse(r.date) }));
+      return { W, H, padX, padY, pts, x, y, lines,
+        grid: [min, (min + max) / 2, max].map((v) => ({ v: fmt(v), y: y(v) })),
+        first: rows[0], last: rows[rows.length - 1] };
+    };
+
+    const reviewChart = computed(() => buildSeriesChart(review.value && review.value.points, ['review_count']));
+    const adChart = computed(() => buildSeriesChart(ads.value && ads.value.points, ['ads', 'new_ads']));
+    const coolingCount = computed(() => {
+      const stores = (data.value && data.value.price_monitor && data.value.price_monitor.stores) || [];
+      return stores.filter((s) => (s.cooldown_remaining_seconds || 0) > 0).length;
+    });
+
     onMounted(async () => {
       competitors.value = await api.get("/api/p02/competitors").catch(() => []);
-      if (competitors.value.length) { cid.value = competitors.value[0].id; await load(); }
+      if (competitors.value.length) { cid.value = competitors.value[0].id; await loadTrend(); }
     });
-    watch(cid, load);
+    watch(cid, loadTrend);
 
-    return { competitors, cid, data, loading, selId, sel, chart, load };
+    return { competitors, cid, tab, days, data, review, ads, loading, selId, sel, chart, reviewChart, adChart,
+      coolingCount, load, loadTrend, buildSeriesChart };
   },
   template: `
   <div>
-    <h2 class="page-title">价格趋势</h2>
+    <h2 class="page-title">趋势分析</h2>
     <div class="panel">
-      <div class="trend-bar">
+      <el-radio-group v-model="tab" size="small" @change="loadTrend">
+        <el-radio-button label="price">价格</el-radio-button>
+        <el-radio-button label="reviews">评论</el-radio-button>
+        <el-radio-button label="ads">广告</el-radio-button>
+      </el-radio-group>
+      <div class="trend-bar" style="margin-top:10px">
         <el-select v-model="cid" placeholder="选择竞品" style="width:280px">
           <el-option v-for="c in competitors" :key="c.id" :value="c.id" :label="c.name + ' · ' + c.domain"/>
         </el-select>
-        <template v-if="data">
-          <span class="muted">商品 {{ data.product_count }} · 有变动 {{ data.changed_count }} · 价格监测 {{ data.price_monitor?.interval_min ?? '-' }} 分钟</span>
+        <el-select v-if="tab !== 'price'" v-model="days" style="width:120px" @change="loadTrend">
+          <el-option :value="30" label="近 30 天"/>
+          <el-option :value="90" label="近 90 天"/>
+          <el-option :value="180" label="近 180 天"/>
+          <el-option :value="365" label="近 365 天"/>
+        </el-select>
+        <template v-if="tab === 'price' && data">
+          <span class="muted">商品 {{ data.product_count }} · 有变动 {{ data.changed_count }} · 价格监测 {{ data.price_monitor?.interval_min ?? '-' }} 分钟<span v-if="coolingCount"> · 限流冷却 {{ coolingCount }} 店</span></span>
         </template>
-        <el-button size="small" text @click="load">刷新</el-button>
+        <span v-else-if="tab === 'reviews' && review" class="muted">商品 {{ review.product_count }} · 采样 {{ review.points.length }} 天</span>
+        <span v-else-if="tab === 'ads' && ads" class="muted">窗口内广告 {{ ads.ad_count }} 条 · 采样 {{ ads.points.length }} 天</span>
+        <el-button size="small" text @click="loadTrend">刷新</el-button>
       </div>
     </div>
     <div v-if="loading" class="panel muted">加载中…</div>
-    <div v-else-if="data && data.products.length" class="trend-grid">
-      <div class="panel trend-list">
-        <el-table :data="data.products" size="small" highlight-current-row @current-change="r => r && (selId = r.id)">
-          <el-table-column prop="title" label="商品" show-overflow-tooltip/>
-          <el-table-column label="现价" width="90"><template #default="{row}">\${{ row.price }}</template></el-table-column>
-          <el-table-column label="变动" width="100"><template #default="{row}">
-            <span :class="'delta-' + row.price_direction">{{ row.price_direction === 'up' ? '↑' : (row.price_direction === 'down' ? '↓' : '→') }} {{ row.price_delta > 0 ? '+' : '' }}{{ row.price_delta }}</span>
-          </template></el-table-column>
-          <el-table-column prop="price_points" label="点数" width="64"/>
+
+    <template v-else-if="tab === 'price'">
+      <div v-if="data && data.products.length" class="trend-grid">
+        <div class="panel trend-list">
+          <el-table :data="data.products" size="small" highlight-current-row @current-change="r => r && (selId = r.id)">
+            <el-table-column prop="title" label="商品" show-overflow-tooltip/>
+            <el-table-column label="现价" width="90"><template #default="{row}">\${{ row.price }}</template></el-table-column>
+            <el-table-column label="变动" width="100"><template #default="{row}">
+              <span :class="'delta-' + row.price_direction">{{ row.price_direction === 'up' ? '↑' : (row.price_direction === 'down' ? '↓' : '→') }} {{ row.price_delta > 0 ? '+' : '' }}{{ row.price_delta }}</span>
+            </template></el-table-column>
+            <el-table-column prop="price_points" label="点数" width="64"/>
+          </el-table>
+        </div>
+        <div class="panel trend-detail" v-if="sel">
+          <div class="td-title"><b>{{ sel.title }}</b><a v-if="sel.url" :href="sel.url" target="_blank" class="muted">↗</a></div>
+          <div class="muted">当前 \${{ sel.price }}<span v-if="sel.compare_at_price"> · 划线 \${{ sel.compare_at_price }}</span> · {{ sel.price_points }} 个采样点 · 首 \${{ sel.first_price }} → 前次 \${{ sel.previous_price }}</div>
+          <svg v-if="chart" :viewBox="'0 0 ' + chart.W + ' ' + chart.H" class="trend-chart">
+            <line v-for="(g, gi) in chart.grid" :key="'g' + gi" :x1="chart.padX" :x2="chart.W - chart.padX" :y1="g.y" :y2="g.y" class="grid"/>
+            <text v-for="(g, gi) in chart.grid" :key="'gt' + gi" :x="6" :y="g.y + 4" class="axis">\${{ g.v }}</text>
+            <path v-if="chart.cmpLine" :d="chart.cmpLine" class="cmp"/>
+            <path :d="chart.line" class="price"/>
+            <circle v-for="(p, i) in chart.pts" :key="i" :cx="chart.x(p.t)" :cy="chart.y(p.price)" r="3" class="dot"/>
+            <text :x="chart.padX" :y="chart.H - 6" class="axis">{{ (chart.first.at || '').slice(0, 10) }}</text>
+            <text :x="chart.W - chart.padX" :y="chart.H - 6" text-anchor="end" class="axis">{{ (chart.last.at || '').slice(0, 10) }}</text>
+          </svg>
+          <div v-else class="muted" style="margin-top:10px">该商品暂无历史快照：等待价格监测 / 插件同步产生数据点。</div>
+          <div class="legend"><span class="lg price"></span>价格 <span class="lg cmp"></span>划线价</div>
+        </div>
+      </div>
+      <div v-else-if="data" class="panel muted">该竞品暂无商品数据：先触发全店采集。</div>
+      <div v-else class="panel muted">请选择竞品。</div>
+    </template>
+
+    <template v-else-if="tab === 'reviews'">
+      <div v-if="review && review.points.length" class="panel">
+        <svg v-if="reviewChart" :viewBox="'0 0 ' + reviewChart.W + ' ' + reviewChart.H" class="trend-chart">
+          <line v-for="(g, gi) in reviewChart.grid" :key="'rg' + gi" :x1="reviewChart.padX" :x2="reviewChart.W - reviewChart.padX" :y1="g.y" :y2="g.y" class="grid"/>
+          <text v-for="(g, gi) in reviewChart.grid" :key="'rgt' + gi" :x="6" :y="g.y + 4" class="axis">{{ g.v }}</text>
+          <path :d="reviewChart.lines.review_count" class="price"/>
+          <circle v-for="(p, i) in reviewChart.pts" :key="i" :cx="reviewChart.x(p.t)" :cy="reviewChart.y(p.review_count)" r="3" class="dot"/>
+          <text :x="reviewChart.padX" :y="reviewChart.H - 6" class="axis">{{ reviewChart.first.date }}</text>
+          <text :x="reviewChart.W - reviewChart.padX" :y="reviewChart.H - 6" text-anchor="end" class="axis">{{ reviewChart.last.date }}</text>
+        </svg>
+        <div class="legend"><span class="lg price"></span>评论数（同日同商品取最新快照）</div>
+        <el-table :data="review.points" size="small" max-height="220">
+          <el-table-column prop="date" label="日期" width="110"/>
+          <el-table-column prop="review_count" label="评论数" width="100"/>
+          <el-table-column label="平均评分" width="100"><template #default="{row}">{{ row.avg_rating ?? '—' }}</template></el-table-column>
+          <el-table-column prop="products" label="商品数" width="80"/>
         </el-table>
       </div>
-      <div class="panel trend-detail" v-if="sel">
-        <div class="td-title"><b>{{ sel.title }}</b><a v-if="sel.url" :href="sel.url" target="_blank" class="muted">↗</a></div>
-        <div class="muted">当前 \${{ sel.price }}<span v-if="sel.compare_at_price"> · 划线 \${{ sel.compare_at_price }}</span> · {{ sel.price_points }} 个采样点 · 首 \${{ sel.first_price }} → 前次 \${{ sel.previous_price }}</div>
-        <svg v-if="chart" :viewBox="'0 0 ' + chart.W + ' ' + chart.H" class="trend-chart">
-          <line v-for="(g, gi) in chart.grid" :key="'g' + gi" :x1="chart.padX" :x2="chart.W - chart.padX" :y1="g.y" :y2="g.y" class="grid"/>
-          <text v-for="(g, gi) in chart.grid" :key="'gt' + gi" :x="6" :y="g.y + 4" class="axis">\${{ g.v }}</text>
-          <path v-if="chart.cmpLine" :d="chart.cmpLine" class="cmp"/>
-          <path :d="chart.line" class="price"/>
-          <circle v-for="(p, i) in chart.pts" :key="i" :cx="chart.x(p.t)" :cy="chart.y(p.price)" r="3" class="dot"/>
-          <text :x="chart.padX" :y="chart.H - 6" class="axis">{{ (chart.first.at || '').slice(0, 10) }}</text>
-          <text :x="chart.W - chart.padX" :y="chart.H - 6" text-anchor="end" class="axis">{{ (chart.last.at || '').slice(0, 10) }}</text>
+      <div v-else-if="review" class="panel muted">暂无评论快照：VOC 定时任务产生数据后展示。</div>
+      <div v-else class="panel muted">请选择竞品。</div>
+    </template>
+
+    <template v-else>
+      <div v-if="ads && ads.points.length" class="panel">
+        <svg v-if="adChart" :viewBox="'0 0 ' + adChart.W + ' ' + adChart.H" class="trend-chart">
+          <line v-for="(g, gi) in adChart.grid" :key="'ag' + gi" :x1="adChart.padX" :x2="adChart.W - adChart.padX" :y1="g.y" :y2="g.y" class="grid"/>
+          <text v-for="(g, gi) in adChart.grid" :key="'agt' + gi" :x="6" :y="g.y + 4" class="axis">{{ g.v }}</text>
+          <path :d="adChart.lines.ads" fill="none" stroke="#4e6ef2" stroke-width="2"/>
+          <path v-if="adChart.lines.new_ads" :d="adChart.lines.new_ads" fill="none" stroke="#d29922" stroke-width="2" stroke-dasharray="4 3"/>
+          <circle v-for="(p, i) in adChart.pts" :key="i" :cx="adChart.x(p.t)" :cy="adChart.y(p.ads)" r="3" class="dot"/>
+          <text :x="adChart.padX" :y="adChart.H - 6" class="axis">{{ adChart.first.date }}</text>
+          <text :x="adChart.W - adChart.padX" :y="adChart.H - 6" text-anchor="end" class="axis">{{ adChart.last.date }}</text>
         </svg>
-        <div v-else class="muted" style="margin-top:10px">该商品暂无历史快照：等待价格监测 / 插件同步产生数据点。</div>
-        <div class="legend"><span class="lg price"></span>价格 <span class="lg cmp"></span>划线价</div>
+        <div class="legend"><span class="lg price"></span>在投广告 <span class="lg cmp"></span>当日新增</div>
+        <el-table :data="ads.points" size="small" max-height="220">
+          <el-table-column prop="date" label="日期" width="110"/>
+          <el-table-column prop="ads" label="在投" width="80"/>
+          <el-table-column prop="new_ads" label="新增" width="80"/>
+          <el-table-column prop="cumulative_ads" label="窗口内累计" width="110"/>
+        </el-table>
       </div>
-    </div>
-    <div v-else-if="data" class="panel muted">该竞品暂无商品数据：先触发全店采集。</div>
-    <div v-else class="panel muted">请选择竞品。</div>
+      <div v-else-if="ads" class="panel muted">暂无广告快照：导入 ATC CSV 或配置 Meta Ad Library 后产生数据点。</div>
+      <div v-else class="panel muted">请选择竞品。</div>
+    </template>
   </div>`,
 };
 

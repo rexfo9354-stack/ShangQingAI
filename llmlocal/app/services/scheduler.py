@@ -5,10 +5,12 @@ from __future__ import annotations
 import atexit
 import logging
 import os
+import threading
 from pathlib import Path
 
 from apscheduler.schedulers.blocking import BlockingScheduler
 from apscheduler.triggers.interval import IntervalTrigger
+from sqlalchemy import select
 
 from app.config import get_config
 from app.db import SessionLocal, init_db
@@ -155,6 +157,99 @@ def job_demand_generate() -> None:
 
 
 
+def job_seo_crawl() -> None:
+    """SEO 定时采集：竞品首页 + 前 N 个商品页（§17.3 缺口）。"""
+    init_db()
+    from app.crawler.web import crawl_competitor_seo
+    from app.models.competitor import Competitor
+
+    with SessionLocal() as session:
+        ids = session.scalars(select(Competitor.id).order_by(Competitor.id)).all()
+    stats = {"competitors": 0, "pages": 0, "failed": 0}
+    limit = max(1, int(_cfg.seo_schedule_limit))
+    for cid in ids:
+        with SessionLocal() as session:
+            try:
+                r = crawl_competitor_seo(session, cid, limit=limit, crawl_products=True)
+                s = r.get("stats") or {}
+                if r.get("error"):
+                    stats["failed"] += 1
+                    log.warning("SEO 采集跳过竞品#%s: %s", cid, r["error"])
+                    continue
+                stats["competitors"] += 1
+                stats["pages"] += int(s.get("pages") or 0)
+                stats["failed"] += int(s.get("failed") or 0)
+            except Exception as exc:
+                stats["failed"] += 1
+                log.exception("SEO 采集失败 竞品#%s: %s", cid, exc)
+    log.info("SEO 定时采集完成: %s", stats)
+
+
+def job_embed_index(*, full: bool = False) -> dict:
+    """Embedding 增量补建；full=True 时循环到无新实体（启动全量补建用）。"""
+    init_db()
+    from app.services import embeddings as emb_svc
+
+    total = 0
+    batches = 0
+    with SessionLocal() as session:
+        while True:
+            result = emb_svc.ensure_embeddings(session, limit=max(1, int(_cfg.embed_index_limit)))
+            if not result.get("available"):
+                log.warning("Embedding 补建不可用（模型未就绪）: %s", result.get("detail") or result)
+                break
+            n = int(result.get("embedded") or 0)
+            total += n
+            batches += 1
+            if n == 0 or not full:
+                break
+            if batches >= 50:  # 启动补建上限，剩余交给定时增量
+                log.info("Embedding 启动补建达到单轮上限（%s 批），剩余由定时任务继续", batches)
+                break
+    log.info("Embedding 补建完成: embedded=%s batches=%s full=%s", total, batches, full)
+    return {"embedded": total, "batches": batches, "full": full}
+
+
+def job_ads_online() -> None:
+    """广告在线定时采集：Meta Ad Library（未配置 token 时诚实跳过）。"""
+    init_db()
+    from app.services.external_fetch import fetch_external_sources, integrations_status
+    from app.models.competitor import Competitor
+
+    if not integrations_status().get("meta_ad_library", {}).get("configured"):
+        log.info("广告在线采集跳过：未配置 META_AD_LIBRARY_TOKEN / META_ACCESS_TOKEN")
+        return
+    with SessionLocal() as session:
+        comps = session.scalars(
+            select(Competitor).where(Competitor.status == "active").order_by(Competitor.id).limit(_cfg.ads_online_limit)
+        ).all()
+        names = [(c.id, c.name) for c in comps if c.name]
+    stats = {"competitors": 0, "ads": 0, "errors": 0}
+    for cid, name in names:
+        with SessionLocal() as session:
+            try:
+                r = fetch_external_sources(
+                    session, query=name, sources=["meta_ad_library"],
+                    geo=_cfg.pop_default_geo, competitor_id=cid,
+                )
+                src = (r.get("sources") or {}).get("meta_ad_library") or {}
+                if src.get("error"):
+                    stats["errors"] += 1
+                    log.warning("广告在线采集失败 %s: %s", name, src["error"])
+                else:
+                    stats["competitors"] += 1
+                    stats["ads"] += int((src.get("ads_import") or {}).get("added") or 0)
+            except Exception as exc:
+                stats["errors"] += 1
+                log.exception("广告在线采集异常 %s: %s", name, exc)
+    with SessionLocal() as session:
+        try:
+            snapshot_all_ads(session)
+        except Exception as exc:
+            log.exception("广告在线采集后快照失败: %s", exc)
+    log.info("广告在线采集完成: %s", stats)
+
+
 def main() -> None:
     init_db()
     if not _cfg.scheduler_enabled:
@@ -224,7 +319,72 @@ def main() -> None:
             _cfg.voc_schedule_limit,
             _cfg.demand_generate_minutes,
         )
+    register_aux_jobs(sched)
     sched.start()
+
+
+def register_aux_jobs(sched) -> None:
+    """SEO / Embedding / 广告在线任务（独立 scheduler 与 api 进程内调度共用）。"""
+    if _cfg.seo_schedule_enabled:
+        sched.add_job(
+            job_seo_crawl,
+            IntervalTrigger(minutes=max(1, _cfg.seo_schedule_minutes)),
+            id="seo_crawl",
+            max_instances=1,
+            coalesce=True,
+            replace_existing=True,
+        )
+        log.info("SEO 定时采集已排程 · 每 %s 分钟（单竞品 %s 页）", _cfg.seo_schedule_minutes, _cfg.seo_schedule_limit)
+    if _cfg.embed_index_enabled:
+        sched.add_job(
+            job_embed_index,
+            IntervalTrigger(minutes=max(1, _cfg.embed_index_minutes)),
+            id="embed_index",
+            max_instances=1,
+            coalesce=True,
+            replace_existing=True,
+        )
+        log.info("Embedding 增量索引已排程 · 每 %s 分钟（单批 %s）", _cfg.embed_index_minutes, _cfg.embed_index_limit)
+        if _cfg.embed_backfill_on_startup:
+            threading.Thread(target=job_embed_index, kwargs={"full": True}, name="embed_backfill", daemon=True).start()
+    if _cfg.ads_online_enabled:
+        sched.add_job(
+            job_ads_online,
+            IntervalTrigger(minutes=max(60, _cfg.ads_online_minutes)),
+            id="ads_online",
+            max_instances=1,
+            coalesce=True,
+            replace_existing=True,
+        )
+        log.info("广告在线采集已排程 · 每 %s 分钟", _cfg.ads_online_minutes)
+
+
+_bg_scheduler = None
+
+
+def start_inprocess_jobs() -> None:
+    """api 进程内调度（IN_PROCESS_SCHEDULER=true 时）：SEO / Embedding / 广告在线。
+
+    价格监测与备份由各自 start_*_scheduler 负责，避免重复排程。
+    """
+    global _bg_scheduler
+    if not _cfg.in_process_scheduler or _bg_scheduler is not None:
+        return
+    try:
+        from apscheduler.schedulers.background import BackgroundScheduler
+    except ImportError:
+        log.warning("未安装 APScheduler，进程内辅助调度未启动")
+        return
+    _bg_scheduler = BackgroundScheduler(timezone="UTC")
+    register_aux_jobs(_bg_scheduler)
+    _bg_scheduler.start()
+
+
+def stop_inprocess_jobs() -> None:
+    global _bg_scheduler
+    if _bg_scheduler:
+        _bg_scheduler.shutdown(wait=False)
+        _bg_scheduler = None
 
 
 if __name__ == "__main__":

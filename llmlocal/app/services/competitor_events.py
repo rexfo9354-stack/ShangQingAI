@@ -143,16 +143,22 @@ def record_snapshot_events(
                 content = f"竞品#{competitor_id} 商品#{product_id} {summary}（{etype}，幅度 {pct:+.1f}%）"
             else:
                 content = f"竞品#{competitor_id} 商品#{product_id} {summary}（{etype}）"
-            session.add(
-                Alert(
-                    event_id=event.id,
-                    alert_level=severity,
-                    title=summary[:200],
-                    content=content,
-                    delivery_status="pending",
-                    created_at=now,
-                )
+            alert = Alert(
+                event_id=event.id,
+                alert_level=severity,
+                title=summary[:200],
+                content=content,
+                delivery_status="pending",
+                created_at=now,
             )
+            session.add(alert)
+            session.flush()
+            try:
+                from app.services.alert_dispatch import dispatch_alert
+
+                dispatch_alert(alert, event)
+            except Exception:  # 触达故障不得影响事件记录（外层采集事务继续）
+                log.exception("告警 Webhook 触达异常（已忽略） alert=%s", alert.id)
     if created_events:
         log.info("竞品事件新增 %d 条（竞品#%s 商品#%s）", len(created_events), competitor_id, product_id)
     return created_events

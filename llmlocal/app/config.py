@@ -70,6 +70,12 @@ class AppConfig:
     crawler_page_delay_seconds: float
     crawler_store_delay_seconds: float
     crawler_rate_limit_cooldown_minutes: float
+    # 可选出口代理（429 封禁时改用不同出口 IP；留空 = 直连）
+    crawler_proxy_url: str
+    # products.json 被限流时的 HTML 兜底（商品页 JSON-LD）
+    crawler_html_fallback_enabled: bool
+    crawler_html_fallback_limit: int
+    crawler_html_fallback_minutes: int
 
     # --- Phase 5–8 平台 Connector（§7）---
     connector_feed_dir: str
@@ -93,6 +99,18 @@ class AppConfig:
     ads_snapshot_minutes: int
     price_monitor_enabled: bool
     price_monitor_minutes: int
+    # SEO 采集 + Embedding 索引补建（§17.3 缺口补齐）
+    seo_schedule_enabled: bool
+    seo_schedule_minutes: int
+    seo_schedule_limit: int
+    embed_index_enabled: bool
+    embed_index_minutes: int
+    embed_index_limit: int
+    embed_backfill_on_startup: bool
+    # 广告在线采集（Meta Ad Library；未配置 token 时诚实跳过）
+    ads_online_enabled: bool
+    ads_online_minutes: int
+    ads_online_limit: int
 
     # AI Agent
     llm_enabled: bool
@@ -149,6 +167,8 @@ class AppConfig:
 
     # --- Phase 1 竞品监控闭环（变化事件与告警 §3.5）---
     alert_min_severity: str
+    alert_webhook_url: str
+    alert_webhook_timeout: float
     event_dedup_hours: int
     price_severity_critical_pct: float
     price_severity_high_pct: float
@@ -223,6 +243,10 @@ class AppConfig:
             crawler_store_delay_seconds=max(0.0, float(os.environ.get("CRAWLER_STORE_DELAY_SECONDS", "3.0"))),
             # 持续限流后的冷却期：期间不再发起采集，等待平台窗口解除
             crawler_rate_limit_cooldown_minutes=max(0.0, float(os.environ.get("CRAWLER_RATE_LIMIT_COOLDOWN_MINUTES", "15.0"))),
+            crawler_proxy_url=os.environ.get("CRAWLER_PROXY_URL", "").strip(),
+            crawler_html_fallback_enabled=_env_bool("CRAWLER_HTML_FALLBACK_ENABLED", True),
+            crawler_html_fallback_limit=max(0, _env_int("CRAWLER_HTML_FALLBACK_LIMIT", 20)),
+            crawler_html_fallback_minutes=max(1, _env_int("CRAWLER_HTML_FALLBACK_MINUTES", 60)),
             # Phase 5–8：Shopify 保持在线；其余平台默认关闭，配置后按离线快照/官方 API 接入
             connector_feed_dir=os.environ.get("CONNECTOR_FEED_DIR", "data/connector_feeds"),
             industry_feed_dir=os.environ.get("INDUSTRY_FEED_DIR", "data/industry_feeds"),
@@ -243,6 +267,16 @@ class AppConfig:
             ads_snapshot_minutes=int(os.environ.get("ADS_SNAPSHOT_MINUTES", "10080")),
             price_monitor_enabled=_env_bool("PRICE_MONITOR_ENABLED", True),
             price_monitor_minutes=max(1, int(os.environ.get("PRICE_MONITOR_MINUTES", "5"))),
+            seo_schedule_enabled=_env_bool("SEO_SCHEDULE_ENABLED", True),
+            seo_schedule_minutes=max(1, _env_int("SEO_SCHEDULE_MINUTES", 1440)),
+            seo_schedule_limit=max(1, _env_int("SEO_SCHEDULE_LIMIT", 10)),
+            embed_index_enabled=_env_bool("EMBED_INDEX_ENABLED", True),
+            embed_index_minutes=max(1, _env_int("EMBED_INDEX_MINUTES", 60)),
+            embed_index_limit=max(1, _env_int("EMBED_INDEX_LIMIT", 200)),
+            embed_backfill_on_startup=_env_bool("EMBED_BACKFILL_ON_STARTUP", True),
+            ads_online_enabled=_env_bool("ADS_ONLINE_ENABLED", False),
+            ads_online_minutes=max(60, _env_int("ADS_ONLINE_MINUTES", 1440)),
+            ads_online_limit=max(1, _env_int("ADS_ONLINE_LIMIT", 10)),
             llm_enabled=_env_bool("LLM_ENABLED", True),
             use_langgraph=_env_bool("USE_LANGGRAPH", True),
             serper_api_key=os.environ.get("SERPER_API_KEY", ""),
@@ -291,6 +325,9 @@ class AppConfig:
             log_dir=os.environ.get("LOG_DIR", str(_PROJECT_ROOT / "data" / "logs")),
             # Phase 1 事件与告警
             alert_min_severity=os.environ.get("ALERT_MIN_SEVERITY", "medium"),
+            # 告警 Webhook 触达：留空 = 仅站内（delivery_status 保持 pending）
+            alert_webhook_url=os.environ.get("ALERT_WEBHOOK_URL", "").strip(),
+            alert_webhook_timeout=max(1.0, float(os.environ.get("ALERT_WEBHOOK_TIMEOUT", "5.0"))),
             event_dedup_hours=max(1, int(os.environ.get("EVENT_DEDUP_HOURS", "72"))),
             price_severity_critical_pct=float(os.environ.get("PRICE_SEVERITY_CRITICAL_PCT", "30")),
             price_severity_high_pct=float(os.environ.get("PRICE_SEVERITY_HIGH_PCT", "15")),
