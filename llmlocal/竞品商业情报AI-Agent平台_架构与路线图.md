@@ -852,7 +852,7 @@ import_csv.py → llmlocal 数据库
 │ 架构图入口  │                              │                       │
 │ 快捷指令    │                              │                       │
 └────────────┴─────────────────────────────┴───────────────────────┘
-         P00 架构图 + P01–P06 结构化页：顶栏或左栏入口，非唯一交互方式
+         P00 架构图 + P01–P13 结构化页：顶栏或左栏入口，非唯一交互方式
 ```
 
 ### 17.3 数据流说明（须在 UI 中可见）
@@ -879,7 +879,7 @@ Extension 单页采集 → CSV 导出 → import_csv → Shopify 全店 crawl
 ✓ Report Agent         → 生成 Markdown 报告
 ```
 
-当前 `mvp-demo.html` 仅有 Toast + 架构节点高亮，**不足以替代** AIUEBridge 式工具日志。
+`mvp-demo.html` 仅有 Toast + 架构节点高亮；AIUEBridge 式执行日志已在**主控制台**（Console，SSE steps 逐步渲染）交付，演示页仍未提供。
 
 ### 17.5 快捷指令 Chip（建议默认集）
 
@@ -896,48 +896,48 @@ Extension 单页采集 → CSV 导出 → import_csv → Shopify 全店 crawl
 ## 18. MVP 现状评估
 
 > 评估基准：架构文档全文 + AIUEBridge Web GUI + 「本地一键安装、免配置大模型」产品目标。  
-> 评估时间：2026-09-16
+> 评估时间：2026-09-16 ｜ **复核时间：2026-11-09**（按实际代码与控制台页面逐项核对；✅/⚠️/⬜ 均以当前实现为准）
 
 ### 18.1 现有前端资产
 
 | 文件 | 定位 | 数据 | 适用场景 |
 |---|---|---|---|
-| `static/mvp-demo.html` | 静态演示 + P00 架构图 | Mock | 离线路演、架构说明 |
-| `static/index.html` + `app.js` | Vue3 + Element Plus 生产页 | 真实 API | 开发者联调、功能验证 |
-| `extension/` | Chrome Side Panel | localStorage | 单页采集（与平台 CSV 衔接） |
+| `static/mvp-demo.html` | 静态演示 + 架构图（Mock） | Mock | 离线路演、架构说明；未接本地 API |
+| `static/index.html` + `app.js` | Vue3 + Element Plus 生产控制台（P01–P13 + Console + P00） | 真实 API | 日常操作主入口 |
+| `extension/` | Chrome Side Panel | localStorage + 直连桥接 | 单页采集（CSV 兜底 / 直连入库） |
 
 ### 18.2 完成度矩阵
 
 | 维度 | 架构要求 | mvp-demo | index.html (Vue) | 说明 |
 |---|---|---|---|---|
-| P00 系统架构图 | ✅ | ✅ | ❌ | 演示页已有；应合并入主控制台 |
-| P01–P06 页面骨架 | ✅ | ⚠️ 约 60% | ✅ 约 75% | 演示页字段不全；Vue 缺 Chat 主区 |
-| 自然语言主控制台 | ✅ | ❌ | ⚠️ 仅 P06 输入框 | 缺对话历史、Session、欢迎语 |
-| Agent 执行日志 | ✅ | ❌ | ❌ | AIUEBridge 核心差异点 |
-| 服务状态栏 | ✅ | ❌ | ⚠️ 仅 DB/Ollama 两行 | 需扩展采集器/AI 引擎状态 |
-| Extension→CSV→平台 | ✅ | ❌ | ⚠️ CLI 有，UI 无 | 缺 CSV 导入入口 |
-| 竞品发现 Agent UI | ✅ | ❌ | ✅ discover 按钮 | 演示页未体现 |
-| V4 历史 Diff/趋势 | ✅ | ❌ | ❌ | 表结构有，UI 无 |
-| 一键启动 start.bat | ✅ | — | ❌ 未实现 | 与产品承诺强相关 |
-| AI 引擎免配置 | ✅ | — | ❌ 仍依赖手动 Ollama | 见 §20 |
+| P00 系统架构图 | ✅ | ✅ | ✅ | 已迁入主控制台「系统架构」页（`P00Arch`），Chip 可跳转 |
+| P01–P06 页面骨架 | ✅ | ⚠️ 约 60% | ✅ | 另有 P07 设置、P08 变化事件、P09 VOC 中心、P10 行业、P13 价格趋势 |
+| 自然语言主控制台 | ✅ | ❌ | ✅ | `Console` 三栏；多会话（`chat_sessions/chat_messages` 落库）、欢迎语、历史恢复 |
+| Agent 执行日志 | ✅ | ❌ | ✅ | 消息 SSE 流式推送 `{agent,status,detail}`，逐步渲染 Router → 子 Agent → Report |
+| 服务状态栏 | ✅ | ❌ | ✅ | 左栏 DB / AI 引擎 / 采集器 / Extension / 价格监控；15s 自动刷新（`/api/status`） |
+| Extension→CSV→平台 | ✅ | ❌ | ✅ | 控制台 Chip「导入 Extension CSV」→ `POST /api/extension/import-csv` |
+| 竞品发现 Agent UI | ✅ | ❌ | ✅ | P02 discover 按钮 + 控制台发现向导（`/api/discover`） |
+| V4 历史 Diff/趋势 | ✅ | ❌ | ⚠️ 部分 | P13 价格趋势（`product_snapshots` + `/api/p02/competitors/{id}/price-trends`）已交付；P08 变化事件可处置；评论/广告独立 Diff 页未做 |
+| 一键启动 start.bat | ✅ | — | ✅ | venv/依赖/.env/seed/AI 引擎三态检测/uvicorn/开浏览器，端口 5559 |
+| AI 引擎免配置 | ✅ | — | ⚠️ 部分 | 三态检测 + 界面内 `/api/ollama/pull` 流式下载 + 程序兜底；仍要求本机已安装 Ollama 服务（未做 Ollama 自带安装包） |
 
 ### 18.3 交互场景满足度
 
 | 场景 | 是否满足 | 备注 |
 |---|---|---|
-| 给投资人/客户看产品形态 | ✅ 基本满足 | `mvp-demo.html` 可用 |
-| 演示架构与 Agent 数据流 | ✅ 满足 | P00 + 架构高亮 |
-| 产品/研发对齐 P01–P06 字段 | ⚠️ 部分 | 缺 P04 明细字段、P05 情感、V4 趋势 |
-| 演示 Extension + 平台闭环 | ❌ 不满足 | 演示页已移除 Extension 区，CSV 链未展示 |
-| 替代真实后台日常操作 | ❌ 不满足 | 需 `index.html` + API |
-| 本地一键安装开箱即用 | ❌ 不满足 | 无 start.bat、无首次模型向导 |
-| 对标 AIUEBridge 控制台体验 | ❌ 不满足 | 缺 Chat 主区 + Agent 日志 + 三栏布局 |
+| 给投资人/客户看产品形态 | ✅ 满足 | `mvp-demo.html` 可用，主控制台亦可演示 |
+| 演示架构与 Agent 数据流 | ✅ 满足 | 主控制台 P00 页 + 控制台顶部数据流条 |
+| 产品/研发对齐 P01–P13 字段 | ✅ 基本满足 | P04 广告明细、P05 情感/主题、P13 趋势均已落地 |
+| 演示 Extension + 平台闭环 | ✅ 满足 | 数据流条 + CSV 导入弹窗 + 直连入库 |
+| 替代真实后台日常操作 | ✅ 满足 | 控制台 + P01–P13 全页面接真实 API |
+| 本地一键安装开箱即用 | ⚠️ 部分 | `start.bat` 已覆盖 Python 侧；Ollama 本体仍需用户自行安装 |
+| 对标 AIUEBridge 控制台体验 | ✅ 满足 | 三栏布局 + Chat 主区 + Agent 日志 + 状态栏 + 右栏数据树 |
 
 ### 18.4 结论
 
-- **`mvp-demo.html`**：适合「架构可视化 + 页面骨架演示」，**不能**视为需求已完整梳理或交互已达标。  
-- **`index.html`**：P01–P06 与 API 联调较好，但**交互范式仍是表单/表格**，未对齐 AIUEBridge 的「自然语言控制台 + Agent 透明」。  
-- **下一步**：以 AIUEBridge 三栏布局为模板，合并 `mvp-demo` 架构图进主控制台，并落实 §19 优先级与 §20 一键安装。
+- **`index.html`（主控制台）**：已完成 AIUEBridge 式「自然语言控制台 + Agent 透明 + 三栏数据浏览」，P01–P13 均接真实 API；Chat 会话、执行日志、状态栏、CSV 导入、P00 架构页均已交付。  
+- **`mvp-demo.html`**：仍为纯 Mock 演示页，用于离线讲架构；「对接本地 API」开关未实现（§19.2-12）。  
+- **剩余缺口**：评论/广告独立 Diff 趋势页、商品→广告下钻、Ollama 自带安装、Redis/Celery 队列状态（均非核心业务链路）。
 
 ---
 
@@ -947,23 +947,23 @@ Extension 单页采集 → CSV 导出 → import_csv → Shopify 全店 crawl
 
 | # | 项 | 说明 | 状态 |
 |---|---|---|---|
-| 1 | `start.bat` / `start.ps1` 一键启动 | venv + deps + seed + 启动 uvicorn + 打开浏览器；用户零命令行 | ⬜ 待做 |
-| 2 | 首次运行 AI 引擎自动准备 | 检测 Ollama/模型 → UI 内下载进度 →「就绪 / 程序兜底」；**禁止**要求用户 `ollama pull` | ⬜ 待做 |
-| 3 | 自然语言主控制台 | 对话历史、Session、欢迎示例、多轮分析 | ⬜ 待做 |
-| 4 | Agent / 工具执行日志 | 逐步展示 Router → 子 Agent → Report | ⬜ 待做 |
-| 5 | 左侧服务状态栏 | DB / AI 引擎 / 采集器 / Extension；15s 自动刷新 | ⬜ 待做 |
-| 6 | 快捷 Chip 指令 | 见 §17.5 | ⬜ 待做 |
-| 7 | 合并 P00 架构图 | 从 `mvp-demo.html` 迁入主控制台顶栏或 P00 页 | ⚠️ 演示页已有 |
+| 1 | `start.bat` / `start.ps1` 一键启动 | venv + deps + seed + 启动 uvicorn + 打开浏览器；用户零命令行 | ✅ 已交付（`llmlocal/start.bat`，端口 5559） |
+| 2 | 首次运行 AI 引擎自动准备 | 检测 Ollama/模型 → UI 内下载进度 →「就绪 / 程序兜底」；**禁止**要求用户 `ollama pull` | ✅ 已交付（三态检测 + `/api/ollama/pull` 流式进度 + 兜底）；Ollama 本体仍需预装 |
+| 3 | 自然语言主控制台 | 对话历史、Session、欢迎示例、多轮分析 | ✅ 已交付（Console + `chat_sessions/chat_messages`） |
+| 4 | Agent / 工具执行日志 | 逐步展示 Router → 子 Agent → Report | ✅ 已交付（SSE steps） |
+| 5 | 左侧服务状态栏 | DB / AI 引擎 / 采集器 / Extension；15s 自动刷新 | ✅ 已交付（含价格监控冷却状态） |
+| 6 | 快捷 Chip 指令 | 见 §17.5 | ✅ 已交付（6 个 Chip + welcome 区） |
+| 7 | 合并 P00 架构图 | 从 `mvp-demo.html` 迁入主控制台顶栏或 P00 页 | ✅ 已交付（主控制台 P00 页 `P00Arch`） |
 
 ### 19.2 P1 — 业务闭环
 
 | # | 项 | 说明 | 状态 |
 |---|---|---|---|
-| 8 | Extension → CSV → 平台 UI | 拖拽/选择 CSV + `import_csv` API；侧边展示数据流 | ⬜ 待做 |
-| 9 | 右侧数据浏览 | 竞品树 → 商品/广告/VOC 详情（对标 AIUEBridge 项目浏览器） | ⬜ 待做 |
-| 10 | 竞品发现入口 | NL 或表单：「激光雕刻机 · 美国 · Shopify」 | ⚠️ API 有，演示页无 |
-| 11 | V4 变化追踪占位 | 价格/评论/广告 Diff 趋势页或 P01 卡片 | ⬜ 待做 |
-| 12 | mvp-demo 对接 API 开关 | 可选「连接本地 API」复用 `index.html` 数据 | ⬜ 待做 |
+| 8 | Extension → CSV → 平台 UI | 拖拽/选择 CSV + `import_csv` API；侧边展示数据流 | ✅ 已交付（`POST /api/extension/import-csv` + 控制台弹窗） |
+| 9 | 右侧数据浏览 | 竞品树 → 商品/广告/VOC 详情（对标 AIUEBridge 项目浏览器） | ✅ 已交付（竞品树 → 商品详情；VOC/广告走对应页面） |
+| 10 | 竞品发现入口 | NL 或表单：「激光雕刻机 · 美国 · Shopify」 | ✅ 已交付（P02 discover + 控制台发现向导） |
+| 11 | V4 变化追踪占位 | 价格/评论/广告 Diff 趋势页或 P01 卡片 | ⚠️ 部分（P13 价格趋势 + P08 变化事件已交付；评论/广告 Diff 页未做） |
+| 12 | mvp-demo 对接 API 开关 | 可选「连接本地 API」复用 `index.html` 数据 | ⬜ 待做（演示页仍为纯 Mock） |
 
 ### 19.3 P2 — 页面字段与体验补全
 
@@ -972,21 +972,21 @@ Extension 单页采集 → CSV 导出 → import_csv → Shopify 全店 crawl
 | 13 | 官网、品类、国家、添加/发现 | P02 | Vue ✅ / demo ❌ |
 | 14 | 广告主、文案、Landing Page、导入/快照 | P04 | Vue ✅ / demo ❌ |
 | 15 | 正/负面统计、AI 分类 | P05 | Vue ✅ / demo ❌ |
-| 16 | 历史报告、Markdown 渲染、导出 PDF/HTML | P06 | Vue ⚠️ / demo ❌ |
+| 16 | 历史报告、Markdown 渲染、导出 PDF/HTML | P06 | ✅（`GET /api/reports/{id}/export`，format 支持 md / html / pdf）/ demo ❌ |
 | 17 | 平均折扣率 | P01 | Vue ✅ / demo ❌ |
-| 18 | 竞品 → 商品 → 广告 下钻导航 | 全局 | ⬜ 待做 |
-| 19 | Redis/Celery 任务队列状态（可选） | 架构/设置 | ⬜ 待做 |
+| 18 | 竞品 → 商品 → 广告 下钻导航 | 全局 | ⚠️ 竞品 → 商品已打通；商品 → 广告未做直跳 |
+| 19 | Redis/Celery 任务队列状态（可选） | 架构/设置 | ⬜ 待做（当前 APScheduler 内置调度） |
 
 ### 19.4 建议实施顺序
 
 ```
-1. start.bat + 首次 AI 引擎向导     ← 兑现「一键安装」承诺
-2. Chat 主控制台 + Agent 日志       ← 对齐 AIUEBridge 核心体验
-3. 左侧状态栏 + 快捷 Chip
-4. CSV 导入 + 数据流说明条
-5. 合并 mvp-demo 架构图 → 主界面
-6. P01–P06 字段补全 + 下钻导航
-7. V4 趋势页
+1. start.bat + 首次 AI 引擎向导     ← 已交付
+2. Chat 主控制台 + Agent 日志       ← 已交付
+3. 左侧状态栏 + 快捷 Chip           ← 已交付
+4. CSV 导入 + 数据流说明条          ← 已交付
+5. 合并 mvp-demo 架构图 → 主界面    ← 已交付（P00 页）
+6. P01–P06 字段补全 + 下钻导航      ← 字段已补全；商品→广告下钻待做
+7. V4 趋势页                        ← P13 价格趋势已交付
 ```
 
 ---
