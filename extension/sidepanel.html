@@ -1,0 +1,374 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>竞品雷达 · Side Panel</title>
+<link rel="stylesheet" href="sidepanel.css">
+</head>
+<body>
+<div class="app">
+
+  <header class="header">
+    <div class="brand">
+      <div class="logo">
+        <svg viewBox="0 0 24 24" fill="none" stroke-width="2.5" stroke-linecap="round">
+          <circle cx="12" cy="12" r="2" fill="#0a0e27" stroke="#0a0e27"/>
+          <path d="M12 3v3M12 18v3M3 12h3M18 12h3" stroke="#0a0e27"/>
+          <circle cx="12" cy="12" r="6" opacity=".55" stroke="#0a0e27"/>
+        </svg>
+      </div>
+      <div class="brand-text">
+        <h1>竞品雷达</h1>
+        <small>竞品情报工作台</small>
+      </div>
+    </div>
+    <nav class="nav nav-top" id="sideNav" aria-label="主导航">
+      <button class="nav-item on" data-v="collect" title="产品分析"><span class="ico">📥</span><span class="lbl">产品分析</span></button>
+      <button class="nav-item nav-ad-detect" data-v="ad-detect" id="navAdDetect" hidden title="投流分析"><span class="ico nav-ico-google" aria-hidden="true"><svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/><path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/><path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"/><path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"/></svg></span><span class="lbl">投流分析</span></button>
+      <button class="nav-item" data-v="archive" title="产品采集库"><span class="ico">📁</span><span class="lbl">产品采集库</span></button>
+      <button class="nav-item" data-v="radar" title="雷达"><span class="ico">📡</span><span class="lbl">雷达</span></button>
+    </nav>
+    <div class="header-actions">
+      <div class="live"><span class="dot"></span><span id="liveCount">0 收藏</span></div>
+      <button type="button" class="header-settings" id="btnHeaderSettings" data-action="switch-view" data-view="settings" title="设置" aria-label="设置"><span class="ico">⚙️</span></button>
+    </div>
+  </header>
+
+  <main class="content">
+
+    <!-- 广告（ATC 采集 / Agent 控制台） -->
+    <section class="view" id="view-ad-detect">
+      <div class="ctx-bar" id="adAtcCtxBar" style="display:none">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
+          <b>当前页面 <span style="font-weight:400;color:var(--cyan);font-size:8px">· 切标签自动同步</span></b>
+          <button class="link-btn" data-action="refresh-current-tab" style="font-size:9px" title="重新读取当前浏览器标签页">刷新 ↻</button>
+        </div>
+        <div class="ctx-field-label">产品标题</div>
+        <div id="adAtcTitle">—</div>
+        <div class="url" id="adAtcUrl"></div>
+        <div class="ctx-domain" id="adAtcDomainInfo"></div>
+        <div id="adAtcHint" style="font-size:9px;color:var(--cyan);margin-top:4px"></div>
+      </div>
+      <div class="atc-panel" id="atcPanel" style="display:none">
+        <div class="atc-head">
+          <b>Google Ads Transparency</b>
+          <span class="atc-badge">广告情报</span>
+        </div>
+        <p class="atc-desc" id="atcDesc">在 ATC 页面打开 Side Panel，一键采集当前可见广告并同步至本地 Agent。</p>
+        <div class="atc-meta" id="atcMeta">—</div>
+        <button class="cta atc-cta" type="button" data-action="capture-atc-ads" id="btnCaptureAtc">📡 采集当前页 → Agent</button>
+        <button class="cta atc-cta" type="button" data-action="capture-atc-batch" id="btnCaptureAtcBatch" style="margin-top:8px;background:linear-gradient(90deg,#7c3aed,#06b6d4)!important">📡 批量：逐个广告主采集</button>
+        <div class="atc-result" id="atcResult"></div>
+      </div>
+      <div class="ctx-bar agent-demo-ctx" id="adDetectCtxBar" style="display:none">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
+          <b>当前页面 <span style="font-weight:400;color:var(--cyan);font-size:8px">· 切标签自动同步</span></b>
+          <button class="link-btn" data-action="refresh-current-tab" style="font-size:9px" title="重新读取当前浏览器标签页">刷新 ↻</button>
+        </div>
+        <div class="ctx-field-label">产品标题</div>
+        <div id="adDetectTitle">—</div>
+        <div class="url" id="adDetectUrl"></div>
+        <div id="adDetectHint" style="font-size:9px;color:var(--cyan);margin-top:4px"></div>
+      </div>
+      <button class="cta agent-demo-focus-btn" type="button" data-action="focus-agent-demo-tab" id="btnFocusAgentDemo" style="display:none;margin-top:12px">↗ 切换到 Agent 控制台标签</button>
+    </section>
+
+    <!-- 采集 -->
+    <section class="view on" id="view-collect">
+      <div class="ctx-bar" id="ctxBar">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
+          <b>当前页面 <span style="font-weight:400;color:var(--cyan);font-size:8px">· 切标签自动同步</span></b>
+          <button class="link-btn" data-action="refresh-current-tab" style="font-size:9px" title="重新读取当前浏览器标签页">刷新 ↻</button>
+        </div>
+        <div class="ctx-field-label">产品标题</div>
+        <div id="ctxTitle">— 未检测到页面 —</div>
+        <div class="url" id="ctxUrl"></div>
+        <div class="ctx-domain" id="ctxDomainInfo"></div>
+        <div id="ctxHint" style="font-size:9px;color:var(--alert);margin-top:4px"></div>
+      </div>
+
+      <div class="entry-grid entry-grid--solo">
+        <button class="entry-btn" data-action="open-save-modal" data-type="page"><span class="e-ico">📄</span>分析产品页<small>解析并保存当前商品</small></button>
+      </div>
+
+      <div class="recent-captures-section">
+        <div class="sec-head">
+          <span class="sec-title">最近采集 <span class="recent-count" id="recentCapturesCount"></span></span>
+        </div>
+        <div class="recent-captures-scroll radar-scroll" id="recentCaptures"></div>
+      </div>
+    </section>
+
+    <!-- 档案 -->
+    <section class="view" id="view-archive">
+      <div class="stats">
+        <div class="stat cool"><div class="label">竞品档案</div><div class="value" id="statArchives">0</div></div>
+        <div class="stat"><div class="label">来源 URL</div><div class="value" id="statUrls">0</div></div>
+        <div class="stat hot"><div class="label">回访记录</div><div class="value" id="statVisits">0</div></div>
+      </div>
+      <div class="sec-head">
+        <span class="sec-title">品类目录</span>
+        <button class="link-btn" data-action="open-category-manage">管理品类</button>
+      </div>
+      <div class="cat-bar" id="categoryBar"></div>
+      <div class="sec-head">
+        <span class="sec-title">跨站聚合档案</span>
+        <div class="sec-head-actions">
+          <button class="link-btn" data-action="sync-captures-to-agent" title="写入本地 Agent 数据库，竞品雷达 P02/P03 可见">同步 Agent ↑</button>
+          <button class="link-btn" data-action="export-captures-csv" title="导出全部采集记录为 CSV，可用 Excel 打开">导出表格 ↓</button>
+          <button class="link-btn" data-action="export-selected-archive-html" title="勾选品类批量导出；未勾选时导出当前选中的单条档案">导出 HTML</button>
+          <button class="link-btn" data-action="switch-view" data-view="collect">产品分析 →</button>
+        </div>
+      </div>
+      <div id="archiveList"></div>
+    </section>
+
+    <!-- 雷达 -->
+    <section class="view" id="view-radar">
+      <div class="stats">
+        <div class="stat"><div class="label">监控竞品</div><div class="value" id="statTotal">0</div></div>
+        <div class="stat hot"><div class="label">24h 变化</div><div class="value" id="statHot">0</div></div>
+        <div class="stat cool"><div class="label">降价提醒</div><div class="value" id="statCool">0</div></div>
+      </div>
+
+      <div class="alert-card" id="radarAlert" style="display:none"></div>
+
+      <div class="revisit-card" id="revisitCard" style="display:none">
+        <div class="rv-title">🔁 回访日志 · 上次为什么存</div>
+        <div class="rv-why" id="rvWhy"></div>
+        <div class="rv-src" id="rvSrc"></div>
+      </div>
+
+      <div class="focus-panel" id="focusPanel" style="display:none">
+        <div class="focus-top">
+          <div class="thumb t1" id="focusEmoji">📦</div>
+          <div style="flex:1;min-width:0">
+            <div class="focus-name" id="focusName">—</div>
+            <div class="focus-meta" id="focusMeta">—</div>
+          </div>
+        </div>
+        <div class="focus-grid">
+          <span class="k">当前价格</span><span class="v" id="focusPrice" style="color:var(--neon)">—</span>
+          <span class="k">库存</span><span class="v" id="focusStock" style="color:var(--neon2)">—</span>
+          <span class="k">Variants</span><span class="v" id="focusVariants">—</span>
+          <span class="k">首次发现</span><span class="v" id="focusFirstSeen">—</span>
+        </div>
+        <div class="chart-wrap" id="chartWrap">
+          <svg viewBox="0 0 440 90" id="mainChart"></svg>
+          <div class="tooltip" id="chartTip"></div>
+        </div>
+        <div class="focus-actions">
+          <button class="btn btn-primary" id="btnCheckFocus" data-action="check-now">立即检查</button>
+          <button class="btn btn-ghost" data-action="export-report">导出报告</button>
+        </div>
+      </div>
+
+      <div class="sec-head">
+        <span class="sec-title">竞品列表</span>
+        <button class="link-btn" data-action="switch-view" data-view="alerts">全部变化 →</button>
+      </div>
+      <div id="compList"></div>
+
+      <button class="cta" data-action="monitor-current">＋ 监控当前页面</button>
+    </section>
+
+    <!-- 提醒 -->
+    <section class="view" id="view-alerts">
+      <div class="stats">
+        <div class="stat hot"><div class="label">今日变化</div><div class="value" id="alertToday">0</div></div>
+        <div class="stat"><div class="label">抓取成功</div><div class="value" id="alertSuccess">—</div></div>
+        <div class="stat"><div class="label">下次检查</div><div class="value" id="alertNext" style="font-size:14px">—</div></div>
+      </div>
+      <div class="sep">今天 · 时间由监控引擎生成</div>
+      <div id="feedToday"></div>
+      <div class="sep">昨天</div>
+      <div id="feedYesterday"></div>
+    </section>
+
+    <!-- 报告 -->
+    <section class="view" id="view-report">
+      <div class="report-hero">
+        <div class="big" id="reportWeek">—</div>
+        <div class="sub" id="reportSub">竞品情报周报</div>
+      </div>
+      <div id="reportRows"></div>
+      <div style="display:flex;gap:6px;margin-top:10px">
+        <button class="btn btn-primary" style="flex:1.4" data-action="export-report">导出 HTML 报告</button>
+        <button class="btn btn-ghost" style="flex:1" data-action="toast-compare">对比</button>
+      </div>
+    </section>
+
+    <!-- 设置 -->
+    <section class="view" id="view-settings">
+      <div class="set-row">
+        <div>自动检查频率<small>监控引擎轮询间隔（演示）</small></div>
+        <select id="freqSelect">
+          <option>6h</option>
+          <option selected>12h</option>
+          <option>24h</option>
+          <option>手动</option>
+        </select>
+      </div>
+      <div class="set-row">
+        <div>浏览器通知<small>重要变化推送</small></div>
+        <div class="toggle on" data-action="flip-toggle" data-name="通知"></div>
+      </div>
+      <div class="set-row">
+        <div>降价阈值<small>降幅 &gt; 5% 标记 HIGH</small></div>
+        <div class="toggle on" data-action="flip-toggle" data-name="降价阈值"></div>
+      </div>
+      <div class="set-row">
+        <div>本地数据存储<small>localStorage · 随扩展持久化</small></div>
+        <span class="pill">正常</span>
+      </div>
+      <button class="cta" style="margin-top:10px" data-action="export-captures-csv">📊 导出采集表格（CSV / Excel）</button>
+      <button class="cta" style="background:linear-gradient(90deg,#ff2d78,#ff5c3a);color:#fff;margin-top:10px" data-action="clear-all-data">清空本地数据</button>
+    </section>
+
+  </main>
+</div>
+
+<!-- 收藏表单 Modal -->
+<div class="modal-overlay" id="saveModal">
+  <div class="modal radar-scroll">
+    <div class="modal-head">
+      <h3 id="modalTitle">收藏到选品库</h3>
+      <button class="modal-close" data-action="close-save-modal">×</button>
+    </div>
+    <div class="form-card" style="border:none;padding:0;background:transparent">
+      <div class="field">
+        <label>产品标题</label>
+        <input id="fTitle" placeholder="自动读取商品名称，可编辑">
+      </div>
+      <div class="field">
+        <label>URL</label>
+        <input id="fUrl" placeholder="https://...">
+      </div>
+      <div class="field" id="fDescriptionField">
+        <label>页面描述</label>
+        <textarea id="fDescription" rows="3" placeholder="自动读取商品页描述，可编辑…"></textarea>
+      </div>
+      <div class="field" id="fReviewField">
+        <label>评价数据</label>
+        <div class="field-row" style="margin-bottom:6px">
+          <div class="field" style="margin:0">
+            <label style="font-size:9px;color:var(--txt-dim)">评价指标</label>
+            <input id="fReviewRating" readonly placeholder="均分 · 如 4.5★">
+          </div>
+          <div class="field" style="margin:0">
+            <label style="font-size:9px;color:var(--txt-dim)">评价条数</label>
+            <input id="fReviewCount" readonly placeholder="如 45">
+          </div>
+        </div>
+        <div class="review-list radar-scroll" id="fReviewList"></div>
+        <div class="review-count-hint" id="fReviewCountHint" style="font-size:9px;color:var(--txt-dim);margin-top:4px"></div>
+      </div>
+      <div class="field-row">
+        <div class="field">
+          <label>网站上线日期 <span class="label-hint">域名注册</span></label>
+          <input id="fDomainRegistered" readonly placeholder="自动查询 RDAP…">
+        </div>
+        <div class="field">
+          <label>注册国家 <span class="label-hint">可能为隐私保护/注册商/托管国</span></label>
+          <input id="fDomainCountry" readonly placeholder="自动查询 RDAP…">
+        </div>
+      </div>
+      <div class="field">
+        <label>网站 IP <span class="label-hint">DNS 解析 A / AAAA</span></label>
+        <input id="fDomainIp" readonly placeholder="自动解析…">
+      </div>
+      <div class="field-row">
+        <div class="field">
+          <label>平台</label>
+          <select id="fPlatform">
+            <option value="Shopify">Shopify</option>
+            <option value="Amazon">Amazon</option>
+            <option value="1688">1688</option>
+            <option value="AliExpress">AliExpress</option>
+            <option value="Temu">Temu</option>
+            <option value="SFCC">SFCC / MVMT</option>
+            <option value="Other">其他</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>采集时价格</label>
+          <input id="fPrice" placeholder="$29.99">
+        </div>
+      </div>
+      <div class="field-row">
+        <div class="field">
+          <label id="fVariantLabel" for="fVariant">变体</label>
+          <input id="fVariant" placeholder="当前选中项">
+        </div>
+        <div class="field" id="fSizesField">
+          <label id="fSizesLabel" for="fSizes">尺码</label>
+          <input id="fSizes" placeholder="如 M、6&quot;">
+        </div>
+      </div>
+      <div class="field" id="fSpecPriceField" style="display:none">
+        <div class="spec-price-head">
+          <label id="fSpecPriceLabel">型号价格 <span class="label-hint">每型号尽量采集变体图 · 入库 Bundle 阶梯</span></label>
+          <label class="spec-export-only" id="fExportCurrentVariantWrap" title="仅影响 CSV 导出，不影响 Agent 入库">
+            <input type="checkbox" id="fExportCurrentVariant"> 导出 CSV 仅当前型号
+          </label>
+        </div>
+        <div class="spec-price-list radar-scroll" id="fSpecPriceList"></div>
+      </div>
+      <div class="field">
+        <label>来源上下文 · 从哪发现的</label>
+        <input id="fSource" placeholder="Google 广告词「gps dog collar」/ 竞品店 Best Sellers">
+      </div>
+      <div class="field">
+        <label>批注 · 为什么存</label>
+        <textarea id="fNote" placeholder="降价明显，主图风格可参考，准备跟卖测试…"></textarea>
+      </div>
+      <div class="field">
+        <label>品类目录 · 根据页面信息推荐 <span class="label-hint">新建/自定义会同步 Agent · P03 品类</span></label>
+        <div class="cat-suggest-row" id="fCategorySuggestions"></div>
+        <select id="fCategory"></select>
+      </div>
+      <div class="duplicate-warn" id="duplicateWarn" style="display:none"></div>
+      <button class="cta" style="margin:4px 0 0" data-action="submit-capture">✓ 确认收藏</button>
+    </div>
+  </div>
+</div>
+
+<!-- 竞品档案详情 Modal -->
+<div class="modal-overlay" id="archiveDetailModal">
+  <div class="modal modal--archive radar-scroll">
+    <div class="modal-head">
+      <h3 id="archiveDetailModalTitle">竞品档案</h3>
+      <button class="modal-close" type="button" data-action="close-archive-detail-modal" aria-label="关闭">×</button>
+    </div>
+    <div id="archiveDetailModalBody" class="archive-modal-body radar-scroll"></div>
+  </div>
+</div>
+
+<!-- 品类管理 Modal -->
+<div class="modal-overlay" id="categoryModal">
+  <div class="modal">
+    <div class="modal-head">
+      <div>
+        <h3>管理品类目录</h3>
+        <p class="modal-sub">增删改会同步至 Agent · P03 品类；删除后档案归入「未分类」</p>
+      </div>
+      <button type="button" class="modal-close" data-action="close-category-manage" aria-label="关闭">×</button>
+    </div>
+    <div class="field-row cat-manage-add-row">
+      <div class="field" style="margin:0;flex:0 0 52px">
+        <input id="newCatEmoji" placeholder="🐾" maxlength="4" style="text-align:center" autocomplete="off">
+      </div>
+      <div class="field" style="margin:0;flex:1">
+        <input id="newCatName" placeholder="新品类名称，如「户外运动」" autocomplete="off">
+      </div>
+      <button type="button" class="btn btn-primary cat-manage-add-btn" data-action="create-category">添加</button>
+    </div>
+    <div id="categoryManageList" class="cat-manage-list radar-scroll"></div>
+  </div>
+</div>
+
+<div class="toast" id="toast"><span id="toastMsg"></span></div>
+
+<script src="sidepanel.js"></script>
+</body>
+</html>

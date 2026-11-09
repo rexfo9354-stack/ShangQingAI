@@ -1,0 +1,60 @@
+# 竞品雷达 AI 平台 · Docker Compose（§19.3）
+# 一键启动：docker compose up -d --build
+# 访问：http://127.0.0.1:5559 （与本地 start.bat 同端口，Chrome 扩展桥接无需改动）
+# 数据：PostgreSQL + pgvector（db 服务）；本地 SQLite 模式不受影响，双模式由 DATABASE_URL 切换
+
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: llmlocal
+      POSTGRES_PASSWORD: llmlocal
+      POSTGRES_DB: llmlocal
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./docker/init-db.sql:/docker-entrypoint-initdb.d/01-vector.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U llmlocal -d llmlocal"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    ports:
+      - "5432:5432" # 暴露给本机工具调试用，可注释掉
+    restart: unless-stopped
+
+  redis:
+    # §3 技术栈预留（任务队列/去重缓存）；当前应用未强依赖，可先注释掉本服务
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    restart: unless-stopped
+
+  api:
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+psycopg2://llmlocal:llmlocal@db:5432/llmlocal
+      # Ollama 跑在宿主机：容器经 host.docker.internal 访问（Win/Mac 原生支持，Linux 见 extra_hosts）
+      # 用 OLLAMA_URL_DOCKER 而非 OLLAMA_URL 注入：避免宿主机本机 env（127.0.0.1）误污染容器
+      OLLAMA_URL: ${OLLAMA_URL_DOCKER:-http://host.docker.internal:11434}
+      # 向量模型默认 bge-m3（docs §3 选型）；主机未装时可 OLLAMA_EMBED_MODEL=nomic-embed-text 起栈
+      OLLAMA_EMBED_MODEL: ${OLLAMA_EMBED_MODEL:-bge-m3}
+      LLM_PROVIDER: ${LLM_PROVIDER:-ollama}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
+      LLM_ENABLED: ${LLM_ENABLED:-true}
+      USE_LANGGRAPH: ${USE_LANGGRAPH:-true}
+      TZ: Asia/Shanghai
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "5559:8000"
+    volumes:
+      - ./data:/app/data # 报告导出/备份等本地产物落盘
+    restart: unless-stopped
+
+volumes:
+  pgdata:

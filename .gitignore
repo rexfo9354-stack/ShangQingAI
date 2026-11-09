@@ -1,0 +1,47 @@
+# ── 环境与密钥（绝不入库）─────────────────────────────────
+.env
+**/.env
+.env.local
+*.pem
+*.key
+
+# ── Python ────────────────────────────────────────────────
+.venv/
+**/.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# ── 数据库与运行时数据 ───────────────────────────────────
+llmlocal/data/*.db
+llmlocal/data/*.db-shm
+llmlocal/data/*.db-wal
+llmlocal/data/backups/
+llmlocal/data/logs/
+llmlocal/data/ads/
+llmlocal/data/*.log
+
+# ── 临时文件 / 大体积中间产物 ─────────────────────────────
+llmlocal/_tmp_prods.json
+llmlocal/_o.json
+
+# ── 一次性抓取与分析脚本产物（根目录）────────────────────
+mejuri_*
+parse_*.py
+parse_*.txt
+compare_*.py
+compare_output.txt
+search_params.txt
+新建 文本文档.html
+
+# ── 截图 ──────────────────────────────────────────────────
+.screenshots/
+新建文件夹/screenshots/
+
+# ── 依赖与构建产物 ────────────────────────────────────────
+node_modules/
+dist/
+
+# ── 系统文件 ──────────────────────────────────────────────
+.DS_Store
+Thumbs.db

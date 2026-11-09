@@ -1,0 +1,67 @@
+{
+  "_comment": "App / 插件市场演示快照（公开信息人工整理；App Store 真实采集走 POST /api/industry/app/sync，Apple 官方 Search API 免凭证）",
+  "items": [
+    {
+      "external_id": "xtool-creative-space",
+      "name": "Creative Space Mobile",
+      "vendor": "xTool",
+      "category": "Graphics & Design",
+      "subcategory": "激光雕刻控制",
+      "url": "https://www.xtool.com/pages/software",
+      "description": "xTool 激光雕刻机的移动端控制与素材库应用",
+      "pricing_model": "free",
+      "price_min": 0,
+      "rating": 3.9,
+      "review_count": 1200,
+      "popularity": 1200,
+      "metadata": {"store": "App Store", "hardware_binding": "xTool D1/P2/M1"}
+    },
+    {
+      "external_id": "glowforge-app",
+      "name": "Glowforge",
+      "vendor": "Glowforge Inc.",
+      "category": "Productivity",
+      "subcategory": "激光切割控制",
+      "url": "https://glowforge.com",
+      "description": "Glowforge 云端激光打印机的官方控制应用",
+      "pricing_model": "free",
+      "price_min": 0,
+      "rating": 3.2,
+      "review_count": 890,
+      "popularity": 890,
+      "metadata": {"store": "App Store", "hardware_binding": "Glowforge Pro/Plus/Basic"}
+    },
+    {
+      "external_id": "koala-inspector",
+      "name": "Koala Inspector",
+      "vendor": "Koala Apps",
+      "category": "Shopping",
+      "subcategory": "Shopify 竞品分析插件",
+      "url": "https://koalainspector.com",
+      "description": "浏览器插件：查看任意 Shopify 店铺的主题、应用、产品与销量估算",
+      "pricing_model": "freemium",
+      "price_min": 0,
+      "price_max": 17,
+      "rating": 4.5,
+      "review_count": 1100,
+      "popularity": 300000,
+      "metadata": {"store": "Chrome Web Store", "users": 300000}
+    },
+    {
+      "external_id": "commerce-inspector",
+      "name": "Commerce Inspector",
+      "vendor": "Commerce Inspector",
+      "category": "Shopping",
+      "subcategory": "电商情报插件",
+      "url": "https://www.commerceinspector.com",
+      "description": "浏览器插件：追踪 Shopify 店铺的新品、销量与广告情报",
+      "pricing_model": "freemium",
+      "price_min": 0,
+      "price_max": 49,
+      "rating": 4.2,
+      "review_count": 640,
+      "popularity": 100000,
+      "metadata": {"store": "Chrome Web Store", "users": 100000}
+    }
+  ]
+}
