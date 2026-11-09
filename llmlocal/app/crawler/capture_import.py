@@ -5,15 +5,16 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlparse
 
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.crawler.shopify import upsert_product
 from app.models.competitor import Competitor, Store
 from app.models.product import Product
-from app.models.review import Review
+from app.models.review import Review, ReviewSnapshot
 from app.processors.normalize import _clean_price
 from app.services.admin_db import _cleanup_competitor_if_empty
 from app.services.product_delete import delete_product_deep
@@ -239,6 +240,41 @@ def _ensure_store(session: Session, domain: str, capture: dict) -> Store | None:
     return store
 
 
+_DATE_FORMATS = (
+    "%Y-%m-%d",
+    "%Y/%m/%d",
+    "%m/%d/%Y",
+    "%d/%m/%Y",
+    "%b %d, %Y",
+    "%B %d, %Y",
+    "%d %b %Y",
+    "%d %B %Y",
+)
+
+
+def _parse_review_date(value) -> datetime | None:
+    """扩展评论日期 → datetime；无法识别返回 None（不猜日期）。"""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    raw = str(value).strip()
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        pass
+    cleaned = re.sub(r"\s+at\s+.*$", "", raw, flags=re.I).strip()
+    for fmt in _DATE_FORMATS:
+        try:
+            return datetime.strptime(cleaned, fmt).replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+    return None
+
+
 def _review_text_from_item(item: dict) -> str:
     body = str(item.get("body") or item.get("content") or item.get("text") or "").strip()
     title = str(item.get("title") or "").strip()
@@ -282,10 +318,27 @@ def _import_reviews(session: Session, product_id: int, capture: dict) -> int:
             title=str(item.get("title") or "")[:400],
             rating=max(0, min(5, rating)),
             content=content,
+            review_date=_parse_review_date(
+                item.get("date") or item.get("datePublished") or item.get("created_at")
+            ),
             analyzed=False,
         ))
         n += 1
     return n
+
+
+def _refresh_review_snapshot(session: Session, product_id: int) -> None:
+    """评论入库后补写当日快照：/api/trends/reviews 只读快照，扩展路径原本不产生。"""
+    session.flush()
+    cnt, avg = session.execute(
+        select(func.count(Review.id), func.avg(Review.rating)).where(Review.product_id == product_id)
+    ).one()
+    session.add(ReviewSnapshot(
+        product_id=product_id,
+        crawl_time=datetime.now(timezone.utc),
+        review_count=int(cnt or 0),
+        avg_rating=round(float(avg or 0), 2),
+    ))
 
 
 def capture_external_id(capture_id: str) -> str:
@@ -384,8 +437,11 @@ def import_captures(session: Session, records: list[dict]) -> dict:
             prod = upsert_product(session, store, raw)
             base_cid = str(rec.get("id") or "").split("::")[0]
             if base_cid and base_cid not in review_done:
-                reviews += _import_reviews(session, prod.id, rec)
+                imported = _import_reviews(session, prod.id, rec)
+                reviews += imported
                 review_done.add(base_cid)
+                if imported:
+                    _refresh_review_snapshot(session, prod.id)
             synced.append({
                 "capture_id": rec.get("id"),
                 "product_id": prod.id,
