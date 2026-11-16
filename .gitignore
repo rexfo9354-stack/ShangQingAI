@@ -25,6 +25,15 @@ llmlocal/data/*.log
 llmlocal/_tmp_prods.json
 llmlocal/_o.json
 
+# ── 运行时日志与导出产物（11-16 补充）──────────────────────
+debug.log
+llmlocal/debug.log
+llmlocal/logs/
+exports/
+.trae-html-share-packages/
+新建文件夹/*.png
+新建文件夹/*.html
+
 # ── 一次性抓取与分析脚本产物（根目录）────────────────────
 mejuri_*
 parse_*.py
