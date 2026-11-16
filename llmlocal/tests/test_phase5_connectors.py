@@ -16,6 +16,7 @@ from dataclasses import asdict
 
 from app.config import get_config
 from app.crawler.connectors import all_connectors, connector_statuses, detect_connector, get_connector
+from app.crawler.connectors.base import Connector, contract_violations, make_normalized
 from app.models import all_models  # noqa: F401
 from app.models.competitor import Competitor, Store
 from app.models.product import Product
@@ -291,3 +292,91 @@ def test_shopify_connector_delegates_to_existing_crawler(session, store, monkeyp
     out = get_connector("shopify").sync(session, store, max_products=10)
     assert out["ok"] and out["upserted"] == 3 and out["platform"] == "shopify"
     assert calls["store_id"] == store.id and calls["kwargs"]["max_products"] == 10
+
+
+# ---------------------------------------------------------------------------
+# 落库契约守卫（⑤ 工程债）：不合格条目在 upsert 前被拒，与 DB 错误区分
+# ---------------------------------------------------------------------------
+
+class _StubConnector(Connector):
+    """打桩连接器：返回预置条目，不触网、不读快照。"""
+
+    platform = "stub"
+    label = "Stub"
+
+    def __init__(self, items):
+        self._items = items
+
+    @property
+    def enabled(self):
+        return True
+
+    def fetch_items(self, store_url, *, limit=0):
+        return list(self._items)
+
+
+def test_contract_violations_passes_valid_item():
+    assert contract_violations(make_normalized(
+        external_id="p1", title="Widget", price=19.9,
+    )) == []
+
+
+def test_contract_violations_catches_missing_and_empty():
+    good = make_normalized(external_id="p1", title="Widget", price=19.9)
+
+    miss = dict(good)
+    del miss["price"]
+    assert any("缺少键 price" in p for p in contract_violations(miss))
+
+    empty = dict(good)
+    empty["title"] = "   "
+    assert any("title 为空" in p for p in contract_violations(empty))
+
+    empty_ext = dict(good)
+    empty_ext["external_id"] = ""
+    assert any("external_id 为空" in p for p in contract_violations(empty_ext))
+
+
+def test_contract_violations_catches_bad_price_and_variants():
+    good = make_normalized(external_id="p1", title="Widget", price=19.9)
+
+    bad_price = dict(good)
+    bad_price["price"] = "free"
+    assert any("price 非数值" in p for p in contract_violations(bad_price))
+
+    bad_variants = dict(good)
+    bad_variants["variants"] = {"not": "a list"}
+    assert any("variants 不是 list" in p for p in contract_violations(bad_variants))
+
+    assert contract_violations("not-a-dict")  # 非 dict 本身即违规
+
+
+def test_sync_rejects_contract_violation_without_db_error(session, store, caplog):
+    bad = make_normalized(external_id="p-bad", title="Bad", price=10.0)
+    del bad["handle"]                      # upsert_product 会 KeyError 的缺键
+    good = make_normalized(external_id="p-ok", title="Good", price=20.0)
+
+    with caplog.at_level("WARNING"):
+        out = _StubConnector([bad, good]).sync(session, store)
+
+    assert out["items"] == 2
+    assert out["upserted"] == 1
+    assert out["failed"] == 1
+    assert out["contract_rejected"] == 1   # 与通用 DB 错误区分的显式计数
+    assert out["ok"] is True
+    # 只有合格条目落库
+    rows = session.scalars(select(Product)).all()
+    assert [p.external_id for p in rows] == ["p-ok"]
+    # 日志如实记录被拒条目及原因（warning，不走 log.exception 的 traceback）
+    assert any("契约拒绝条目" in r.getMessage() for r in caplog.records)
+
+
+def test_sync_all_rejected_returns_not_ok(session, store):
+    bad = make_normalized(external_id="p-bad", title="Bad", price=10.0)
+    del bad["price"]
+
+    out = _StubConnector([bad, bad]).sync(session, store)
+    assert out["ok"] is False
+    assert out["upserted"] == 0 and out["failed"] == 2
+    assert out["contract_rejected"] == 2
+    assert session.scalar(select(Product)) is None  # 无任何写入

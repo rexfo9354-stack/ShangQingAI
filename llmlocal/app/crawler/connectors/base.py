@@ -116,6 +116,41 @@ def make_normalized(
     }
 
 
+# upsert_product 直接下标访问的键（缺任一键 → KeyError，落库前必须拦截）
+_CONTRACT_KEYS = (
+    "external_id", "handle", "title", "url", "description", "vendor",
+    "product_type", "price", "compare_at_price", "currency",
+    "tags", "images", "options", "variants",
+)
+_CONTRACT_NONEMPTY = ("external_id", "handle", "title")
+
+
+def contract_violations(item: Any) -> list[str]:
+    """落库契约校验（纯函数）：返回违规原因列表，空列表 = 通过。
+
+    - 必需键存在：upsert_product 直接下标访问的 13 键 + variants；
+    - 标识字段非空：external_id / handle / title；
+    - price 可数值化（variants 须为 list，compare_at_price 允许 None）。
+    """
+    if not isinstance(item, dict):
+        return [f"item 不是 dict: {type(item).__name__}"]
+    problems: list[str] = []
+    for key in _CONTRACT_KEYS:
+        if key not in item:
+            problems.append(f"缺少键 {key}")
+    for key in _CONTRACT_NONEMPTY:
+        if key in item and not str(item.get(key) or "").strip():
+            problems.append(f"{key} 为空")
+    if "price" in item:
+        try:
+            float(item["price"])
+        except (TypeError, ValueError):
+            problems.append(f"price 非数值: {item['price']!r}")
+    if "variants" in item and not isinstance(item["variants"], list):
+        problems.append(f"variants 不是 list: {type(item['variants']).__name__}")
+    return problems
+
+
 class Connector:
     """平台连接器基类：detect / enabled / fetch_items / sync。"""
 
@@ -279,9 +314,19 @@ class Connector:
         for item in items:
             if max_products and out["upserted"] >= max_products:
                 break
+            item["currency"] = cur
+            item["platform"] = self.platform
+            problems = contract_violations(item)
+            if problems:
+                # 契约拒绝：不进 DB、不 rollback（未产生任何写入），与通用落库错误区分
+                out["failed"] += 1
+                out["contract_rejected"] = out.get("contract_rejected", 0) + 1
+                log.warning(
+                    "%s 契约拒绝条目（未落库）external_id=%s: %s",
+                    self.platform, item.get("external_id", "?"), "; ".join(problems),
+                )
+                continue
             try:
-                item["currency"] = cur
-                item["platform"] = self.platform
                 upsert_product(session, store, item)
                 out["upserted"] += 1
             except Exception as exc:
