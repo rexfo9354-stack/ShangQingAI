@@ -201,11 +201,13 @@ def stats_categories(
     # key = industry_category_id or None；聚合各市场
     agg: dict[int | None, dict] = {}
     for r in rows:
+        # 缓存填充不依赖 industry_id 过滤：不传过滤时下方 else 分支同样需要 ic
+        if r.industry_category_id and r.industry_category_id not in ind_cache:
+            ind_cache[r.industry_category_id] = db.get(
+                IndustryCategory, r.industry_category_id
+            )
         if industry_id is not None:
             ic = ind_cache.get(r.industry_category_id)
-            if ic is None and r.industry_category_id:
-                ic = db.get(IndustryCategory, r.industry_category_id)
-                ind_cache[r.industry_category_id] = ic
             if ic is None or ic.industry_id != industry_id:
                 continue
         a = agg.setdefault(r.industry_category_id, {
@@ -229,7 +231,18 @@ def stats_categories(
                 **a,
             })
         else:
-            ic = ind_cache[ind_id]
+            ic = ind_cache.get(ind_id)
+            if ic is None:
+                # 孤儿引用（品类已删除、快照残留）：按未映射展示，避免 500
+                items.append({
+                    "industry_category_id": ind_id,
+                    "industry_category_code": None,
+                    "industry_category_name": None,
+                    "industry_category_path": None,
+                    "is_unmapped_bucket": True,
+                    **a,
+                })
+                continue
             items.append({
                 "industry_category_id": ic.id,
                 "industry_category_code": ic.code,
