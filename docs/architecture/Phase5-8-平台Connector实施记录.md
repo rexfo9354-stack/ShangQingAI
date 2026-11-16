@@ -136,5 +136,6 @@
 - 页面：导航新增「SaaS 情报 / App·插件市场 / B2B 工业品」，共用 P10 只读组件（搜索、统计、表格、空态说明）；
 - 验收：`tests/test_phase6_8_industry.py`（5 用例）覆盖汇总、搜索/品类过滤、详情、未知行业 404、只读 API；
 - 边界：三业务线的采集、写库、支付、商店审核均未接入；后续按 Phase 6–8 方案逐条补充，现有表结构无需重建。
+  - **2026-11-16 更新**：上句「采集、写库未接入」已部分过时——`app/services/industry_ingest.py` 已落地离线快照 feed + 官方 API 通道（Product Hunt GraphQL 需 token、iTunes Search、App Store 排行榜 RSS、UN Comtrade，全部免未授权抓取），`sync_industry()` 按 `(industry, source, external_id)` 幂等 upsert 写入 `industry_entities`，并有 `tests/test_phase6_8_ingest.py` 覆盖；本轮新增 `fetch_appstore_top`（Apple 官方排行榜 RSS，rank 入 metadata）并真实接口实测 200。支付、商店审核按「先最小模型 + 只读入口」方案原则仍未接入。
 
 全量回归：**150 passed**。

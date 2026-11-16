@@ -170,6 +170,80 @@ def test_app_sync_api_failure_degrades(session, tmp_path, monkeypatch):
     assert any("error" in s and s["source"] == "appstore" for s in out["sources"])
 
 
+# --- Phase 8 深化：App Store 官方排行榜 RSS（免凭证） ---
+
+
+def _rss_payload():
+    return {"feed": {"results": [
+        {"id": "111", "name": "Top One", "artistName": "Acme",
+         "url": "https://apps.apple.com/us/app/one/id111",
+         "genres": ["Productivity"], "releaseDate": "2026-01-01",
+         "artworkUrl100": "https://img/1.png"},
+        {"id": "222", "name": "Top Two", "artistName": "Beta",
+         "url": "https://apps.apple.com/us/app/two/id222", "genres": []},
+    ]}}
+
+
+def test_fetch_appstore_top_maps_rank(monkeypatch):
+    seen: dict[str, str] = {}
+
+    def fake_get(url, **kw):
+        seen["url"] = url
+        return _FakeResp(_rss_payload())
+
+    monkeypatch.setattr(ingest.requests, "get", fake_get)
+    items = ingest.fetch_appstore_top(country="us", chart="top-free", limit=5)
+    assert seen["url"].endswith("/us/apps/top-free/5/apps.json")
+    assert len(items) == 2
+    first, second = items
+    assert first["source"] == "appstore_top"
+    assert first["external_id"] == "111" and first["vendor"] == "Acme"
+    assert first["category"] == "Productivity"
+    meta1 = json.loads(first["extra_data"])
+    assert meta1["rank"] == 1 and meta1["chart"] == "top-free" and meta1["country"] == "us"
+    assert meta1["release_date"] == "2026-01-01"
+    assert json.loads(second["extra_data"])["rank"] == 2
+    assert second["category"] == ""  # genres 为空时 category 留空
+
+
+def test_app_sync_includes_top_chart_idempotent(session, tmp_path, monkeypatch):
+    def routed_get(url, **kw):
+        if "marketingtools" in url or "rss" in url:
+            return _FakeResp(_rss_payload())
+        return _FakeResp({"results": []})  # Search 空回
+
+    monkeypatch.setattr(ingest.requests, "get", routed_get)
+    out = ingest.sync_industry(session, "app", feed_dir=str(tmp_path))
+    by_source = {s["source"]: s for s in out["sources"]}
+    assert by_source["appstore_top"]["items"] == 2
+
+    # 幂等：再同步一次 → 全部 update，不新增行
+    out2 = ingest.sync_industry(session, "app", feed_dir=str(tmp_path))
+    by2 = {s["source"]: s for s in out2["sources"]}
+    assert by2["appstore_top"]["inserted"] == 0 and by2["appstore_top"]["updated"] == 2
+    rows = session.scalars(
+        select(IndustryEntity).where(
+            IndustryEntity.industry == "app",
+            IndustryEntity.source == "appstore_top",
+        )
+    ).all()
+    assert len(rows) == 2
+
+
+def test_app_top_chart_failure_degrades(session, tmp_path, monkeypatch):
+    def routed_get(url, **kw):
+        if "marketingtools" in url or "rss" in url:
+            raise ingest.requests.RequestException("rss boom")
+        return _FakeResp(_appstore_payload())
+
+    monkeypatch.setattr(ingest.requests, "get", routed_get)
+    out = ingest.sync_industry(session, "app", feed_dir=str(tmp_path))
+    assert any(s.get("error") and s["source"] == "appstore_top" for s in out["sources"])
+    # Search 源不受排行榜故障影响
+    by_source = {s["source"]: s for s in out["sources"]}
+    assert by_source["appstore"]["items"] == 2
+
+
 def test_b2b_feed_sync_with_quote_metadata(session, tmp_path, monkeypatch):
     monkeypatch.setattr(ingest.requests, "get",
                         lambda *a, **k: _FakeResp({"data": []}))  # Comtrade 空回

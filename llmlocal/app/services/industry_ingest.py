@@ -2,7 +2,8 @@
 
 合规分层（与平台 Connector 同一原则）：
 1. 离线快照 feed：INDUSTRY_FEED_DIR/<industry>/*.json（数组或 {"items": [...]}），始终可用；
-2. 可选官方 API：Product Hunt GraphQL（需 PRODUCTHUNT_API_TOKEN），无 token 不发起任何网络请求；
+2. 可选官方 API：Product Hunt GraphQL（需 PRODUCTHUNT_API_TOKEN，无 token 不发起任何网络请求）、
+   Apple iTunes Search 与 App Store 排行榜 RSS（公开免凭证）、UN Comtrade（可选 key）；
 不做未授权 HTML 抓取。所有来源按 (industry, source, external_id) 幂等 upsert。
 """
 
@@ -196,6 +197,52 @@ def fetch_appstore(
     return deduped
 
 
+def fetch_appstore_top(
+    country: str = "us",
+    chart: str = "top-free",
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    """Apple 官方 App Store 排行榜 RSS（rss.applemarketingtools.com，免凭证公开接口）。
+
+    rank = 榜内名次（1 起），写入 metadata 随每次同步幂等刷新；不伪造 popularity。
+    出网代理复用 CRAWLER_PROXY_URL（未配置则直连）。
+    """
+    limit = max(1, min(limit, 200))
+    proxy = (getattr(get_config(), "crawler_proxy_url", "") or "").strip()
+    resp = requests.get(
+        f"https://rss.applemarketingtools.com/api/v2/{country}/apps/{chart}/{limit}/apps.json",
+        timeout=20,
+        proxies={"http": proxy, "https": proxy} if proxy else None,
+    )
+    resp.raise_for_status()
+    results = (resp.json().get("feed") or {}).get("results") or []
+    items: list[dict[str, Any]] = []
+    for rank, r in enumerate(results, start=1):
+        if not isinstance(r, dict):
+            continue
+        genres = r.get("genres") if isinstance(r.get("genres"), list) else []
+        norm = _normalize({
+            "external_id": str(r.get("id") or ""),
+            "name": r.get("name"),
+            "vendor": r.get("artistName"),
+            "category": str(genres[0]) if genres else "",
+            "url": r.get("url"),
+            "metadata": {"rank": rank, "chart": chart, "country": country,
+                         "release_date": r.get("releaseDate"),
+                         "artwork": r.get("artworkUrl100")},
+        }, "appstore_top")
+        if norm:
+            items.append(norm)
+    seen: set[str] = set()
+    deduped: list[dict[str, Any]] = []
+    for it in items:
+        if it["external_id"] in seen:
+            continue
+        seen.add(it["external_id"])
+        deduped.append(it)
+    return deduped
+
+
 def fetch_comtrade(
     reporters: dict[str, str] | None = None,
     period: str | None = None,
@@ -320,6 +367,14 @@ def sync_industry(
         if api_items:
             stats = upsert_items(db, industry, api_items)
             sources.append({"source": "appstore", "items": len(api_items), **stats})
+        try:
+            top_items = fetch_appstore_top(limit=limit)
+        except requests.RequestException as exc:
+            top_items = []
+            sources.append({"source": "appstore_top", "error": str(exc)[:200]})
+        if top_items:
+            stats = upsert_items(db, industry, top_items)
+            sources.append({"source": "appstore_top", "items": len(top_items), **stats})
     if industry == "b2b":
         try:
             api_items = fetch_comtrade()
