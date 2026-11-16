@@ -20,12 +20,35 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models.ad import Ad, AdSnapshot
-from app.models.competitor import Competitor
+from app.models.competitor import Competitor, Store
 from app.models.product import Product
 
 log = logging.getLogger(__name__)
 
 _REQUIRED_KEYS = ("advertiser", "landing_page", "creative_hash")
+
+# 商品解析：落地页商品 handle、创意文本价格/促销、badge 噪声清洗
+_PRODUCT_PATH_RE = re.compile(r"/products/([^/?#]+)", re.I)
+_PRICE_RE = re.compile(
+    r"(?:(US\$|USD|\$|€|EUR|£|GBP)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)"
+    r"|([0-9][0-9,]*(?:\.[0-9]{1,2})?)\s*(USD|EUR|GBP))",
+    re.I,
+)
+_OFFER_PATTERNS = (
+    re.compile(r"\b\d{1,2}%\s*off\b", re.I),
+    re.compile(r"\bsave\s+(?:up\s+to\s+)?(?:US\$|USD|\$|€|EUR|£|GBP)\s*[0-9][0-9,.]*", re.I),
+    re.compile(r"\bfree\s+(?:standard\s+)?shipping\b", re.I),
+    re.compile(r"\bbuy\s+\d+[,\s]*get\s+\d+\b", re.I),
+    re.compile(r"\b\d+\s+for\s+(?:US\$|USD|\$|€|EUR|£|GBP)\s*[0-9][0-9,.]*", re.I),
+    re.compile(r"\b(?:limited|holiday|seasonal|clearance)\s+(?:sale|offer|deal)\b", re.I),
+)
+_BADGE_NOISE = re.compile(r"^(?:已验证|已驗證|verified|verification)$", re.I)
+_STOPWORDS = {
+    "the", "and", "with", "for", "from", "this", "that", "your", "our", "new",
+    "sale", "shop", "buy", "free", "best", "more", "all", "set", "pack", "men",
+    "women", "mens", "womens", "kids", "unisex", "size", "color", "off",
+}
+
 
 
 def _clip(value: object, max_len: int) -> str:
@@ -67,6 +90,125 @@ def _domain_from_url(url: str) -> str:
         return host
     except Exception:
         return ""
+
+
+def _clean_creative_text(text: object, max_len: int = 4000) -> str:
+    """清洗 ATC 卡片文本：去掉「已验证/Verified」等 badge 噪声与空分隔符。"""
+    raw = str(text or "")
+    if not raw:
+        return ""
+    parts = re.split(r"\s*[·•|]\s*|\n", raw)
+    kept: list[str] = []
+    seen: set[str] = set()
+    for part in parts:
+        item = part.strip()
+        if not item or _BADGE_NOISE.match(item):
+            continue
+        key = item.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        kept.append(item)
+    return " · ".join(kept)[:max_len].strip()
+
+
+def _parse_price_offer(text: str) -> tuple[float | None, str]:
+    """从创意文本解析价格与促销信息；解析不到就返回 None/空串，不猜。"""
+    body = _clean_creative_text(text)
+    if not body:
+        return None, ""
+    price = None
+    for m in _PRICE_RE.finditer(body):
+        start, end = m.span()
+        prefix = body[max(0, start - 12):start].lower()
+        suffix = body[end:end + 6].lower()
+        # 折扣语境里的金额（save $30 / $30 off / orders over $50）不是商品价
+        if re.search(r"(?:save|saving|savings|spend|over|under)\s*(?:up\s+to\s+)?$", prefix):
+            continue
+        if suffix.startswith(" off"):
+            continue
+        num = m.group(2) or m.group(3) or ""
+        try:
+            price = float(num.replace(",", ""))
+        except ValueError:
+            price = None
+        break
+    offer = ""
+    earliest = None
+    for pattern in _OFFER_PATTERNS:
+        hit = pattern.search(body)
+        if hit and (earliest is None or hit.start() < earliest):
+            earliest = hit.start()
+            offer = hit.group(0).strip()[:300]
+    return price, offer
+
+
+def _product_handle_from_url(url: str) -> str:
+    """落地页 → 商品 handle（仅 /products/<handle> 形式可确定商品）。"""
+    if not url:
+        return ""
+    try:
+        path = urlparse(url).path or ""
+    except Exception:
+        return ""
+    m = _PRODUCT_PATH_RE.search(path)
+    return m.group(1).strip("/") if m else ""
+
+
+def _tokens(text: str) -> list[str]:
+    return [
+        t for t in re.findall(r"[a-z0-9]+", (text or "").lower())
+        if len(t) >= 4 and t not in _STOPWORDS
+    ]
+
+
+class _ProductResolver:
+    """广告 → 商品匹配：先按落地页 handle 精确匹配，再按创意文本做标题 token 匹配。"""
+
+    def __init__(self, session: Session):
+        self.session = session
+        self._by_competitor: dict[int, list[Product]] = {}
+
+    def by_handle(self, handle: str) -> Product | None:
+        handle = (handle or "").strip()
+        if not handle:
+            return None
+        return self.session.scalar(select(Product).where(Product.handle == handle))
+
+    def _candidates(self, competitor_id: int | None) -> list[Product]:
+        if not competitor_id:
+            return []
+        if competitor_id not in self._by_competitor:
+            self._by_competitor[competitor_id] = list(
+                self.session.scalars(
+                    select(Product)
+                    .join(Store, Product.store_id == Store.id)
+                    .where(Store.competitor_id == competitor_id)
+                    .order_by(Product.id.desc())
+                    .limit(800)
+                ).all()
+            )
+        return self._by_competitor[competitor_id]
+
+    def by_text(self, competitor_id: int | None, text: str) -> Product | None:
+        """标题 token 覆盖率 ≥75% 且至少命中 2 个有效词才采用，避免误配。"""
+        tokens = _tokens(text)
+        if len(tokens) < 2:
+            return None
+        haystack = " ".join(tokens)
+        best: tuple[float, Product] | None = None
+        for prod in self._candidates(competitor_id):
+            ptoks = _tokens(prod.title)
+            if len(ptoks) < 2:
+                continue
+            hits = [t for t in ptoks if t in tokens]
+            coverage = len(hits) / len(ptoks)
+            if coverage < 0.75 or len(hits) < 2:
+                continue
+            score = coverage + (0.2 if " ".join(ptoks) in haystack else 0.0)
+            if best is None or score > best[0]:
+                best = (score, prod)
+        return best[1] if best else None
 
 
 def _extract_advertiser_id(rec: dict) -> str:
@@ -204,20 +346,6 @@ def import_advertisers(
     return {"added": added, "updated": updated, "skipped": skipped, "total": added + updated}
 
 
-def _detect_product(product_id: int | None, landing_page: str, session: Session) -> int | None:
-    if product_id:
-        return product_id
-    if not landing_page:
-        return None
-    # 从落地页 handle 匹配商品
-    try:
-        handle = landing_page.rstrip("/").split("/")[-1]
-        prod = session.scalar(select(Product).where(Product.handle == handle))
-        return prod.id if prod else None
-    except Exception:
-        return None
-
-
 def _ad_record_dedupe_key(rec: dict) -> str:
     adv = _clip(rec.get("advertiser", ""), 200).lower()
     ch = _clip(rec.get("creative_hash", ""), 64)
@@ -259,7 +387,7 @@ def _find_existing_ad(session: Session, adv: str, ext: str, creative_hash: str) 
     return None
 
 
-def _import_one_ad(session: Session, rec: dict, now: datetime) -> str:
+def _import_one_ad(session: Session, rec: dict, now: datetime, resolver: "_ProductResolver | None" = None) -> str:
     """写入单条广告，返回 'added' | 'updated'。"""
     if not all(k in rec for k in _REQUIRED_KEYS):
         return "skipped"
@@ -267,6 +395,7 @@ def _import_one_ad(session: Session, rec: dict, now: datetime) -> str:
     if not adv.strip():
         return "skipped"
 
+    resolver = resolver or _ProductResolver(session)
     advertiser_id = _extract_advertiser_id(rec)
     country = _clip(rec.get("country") or rec.get("region") or "US", 40).upper()
     platform = _clip(rec.get("platform") or rec.get("channel") or "", 30).upper()
@@ -285,7 +414,10 @@ def _import_one_ad(session: Session, rec: dict, now: datetime) -> str:
     else:
         ad.last_seen = now
 
-    lp = _clip(rec.get("landing_page", ""), 500)
+    lp = _clip(
+        rec.get("landing_page") or rec.get("click_url") or rec.get("final_url") or rec.get("target_url") or "",
+        500,
+    )
     domain_key = _clip(str(rec.get("domain", "")).lower().replace("www.", ""), 200)
     if not domain_key:
         domain_key = _domain_from_url(lp)
@@ -304,21 +436,40 @@ def _import_one_ad(session: Session, rec: dict, now: datetime) -> str:
 
     ad.advertiser_id = advertiser_id
     ad.landing_page = lp
-    ad.product_id = _detect_product(ad.product_id, lp, session)
-    ad.product_guess = _clip(rec.get("product_guess", rec.get("product", "")), 300)
     ad.domain = domain_key
+
+    # 创意文本清洗 + 商品/价格/促销解析（顺序：显式字段 → 落地页 handle → 标题 token 匹配）
+    headline = _clip(_clean_creative_text(rec.get("headline"), 500), 500)
+    body_text = _clean_creative_text(rec.get("body"))
+    creative_text = " ".join(x for x in (headline, body_text) if x)
+
+    product = None
+    explicit_pid = rec.get("product_id") or ad.product_id
+    if explicit_pid:
+        product = session.get(Product, int(explicit_pid))
+    if product is None:
+        product = resolver.by_handle(_product_handle_from_url(lp))
+    if product is None:
+        product = resolver.by_text(ad.competitor_id, creative_text)
+    if product is not None:
+        ad.product_id = product.id
+
+    explicit_guess = _clip(rec.get("product_guess", rec.get("product", "")), 300).strip()
+    ad.product_guess = explicit_guess or (product.title if product else "")
+
+    parsed_price, parsed_offer = _parse_price_offer(creative_text)
     ad.format = _clip(rec.get("format", "text"), 20)
     ad.channel = platform or _clip(rec.get("channel", ""), 30)
     ad.country = country
     ad.creative_hash = creative_hash or ad.creative_hash
     ad.copy_hash = _clip(rec.get("copy_hash", ""), 64)
-    ad.headline = _clip(rec.get("headline", ""), 500)
-    ad.body = _clip(rec.get("body", ""), 4000)
+    ad.headline = headline
+    ad.body = body_text
     try:
-        ad.price = float(rec["price"]) if rec.get("price") not in (None, "", 0) else ad.price
+        ad.price = float(rec["price"]) if rec.get("price") not in (None, "", 0) else (parsed_price or ad.price)
     except (TypeError, ValueError):
-        pass
-    ad.offer = _clip(rec.get("offer", ""), 300)
+        ad.price = parsed_price or ad.price
+    ad.offer = _clip(rec.get("offer", ""), 300) or parsed_offer
     ad.impressions_low = _safe_int(rec.get("impressions_low"), 0)
     ad.impressions_high = _safe_int(rec.get("impressions_high"), 0)
     ad.active = bool(rec.get("active", True))
@@ -339,11 +490,12 @@ def _import_one_ad(session: Session, rec: dict, now: datetime) -> str:
 def import_ads(session: Session, records: list[dict]) -> dict:
     now = datetime.now(timezone.utc)
     records, deduped = _dedupe_ad_records(records)
+    resolver = _ProductResolver(session)
     added = updated = skipped = 0
     for rec in records:
         try:
             with session.begin_nested():
-                action = _import_one_ad(session, rec, now)
+                action = _import_one_ad(session, rec, now, resolver)
             if action == "added":
                 added += 1
             elif action == "updated":

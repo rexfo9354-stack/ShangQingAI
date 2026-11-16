@@ -7,15 +7,19 @@
 from __future__ import annotations
 
 import json
+import logging
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy import func
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
-from app.db import get_db
+from app.db import commit_with_retry, get_db
 from app.models.chat import ChatMessage, ChatSession
+
+log = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -47,21 +51,31 @@ def save_exchange(
     error: bool = False,
 ) -> None:
     """一问一答落库，并刷新会话标题（首条）与更新时间。"""
-    db.add(ChatMessage(session_id=chat.id, role="user", text=question))
-    db.add(
-        ChatMessage(
-            session_id=chat.id,
-            role="assistant",
-            text=answer_md or "",
-            steps=json.dumps(steps or [], ensure_ascii=False),
-            intent=intent or "",
-            error=1 if error else 0,
+
+    def _stage() -> None:
+        # rollback 会丢弃待提交对象，重试前需重新挂载
+        db.add(ChatMessage(session_id=chat.id, role="user", text=question))
+        db.add(
+            ChatMessage(
+                session_id=chat.id,
+                role="assistant",
+                text=answer_md or "",
+                steps=json.dumps(steps or [], ensure_ascii=False),
+                intent=intent or "",
+                error=1 if error else 0,
+            )
         )
-    )
-    if chat.title in ("", "新会话"):
-        chat.title = question.strip().replace("\n", " ")[:_TITLE_LEN] or "新会话"
-    chat.updated_at = datetime.now(timezone.utc)
-    db.commit()
+        if chat.title in ("", "新会话"):
+            chat.title = question.strip().replace("\n", " ")[:_TITLE_LEN] or "新会话"
+        chat.updated_at = datetime.now(timezone.utc)
+
+    _stage()
+    try:
+        commit_with_retry(db, replay=_stage)
+    except OperationalError:
+        # 落库失败不应吞掉本次分析结果：回滚并记录，回答照常返回
+        log.exception("对话落库失败（不影响本次回答）")
+        db.rollback()
 
 
 def history_context(db: Session, session_id: int, limit: int = _HISTORY_LIMIT) -> str:
@@ -101,7 +115,7 @@ def list_sessions(db: Session = Depends(get_db)) -> list[dict]:
 def create_session(body: SessionIn, db: Session = Depends(get_db)) -> dict:
     s = ChatSession(title=(body.title or "新会话")[:120])
     db.add(s)
-    db.commit()
+    commit_with_retry(db)
     db.refresh(s)
     return s.as_dict()
 
@@ -147,7 +161,7 @@ def add_message(session_id: int, body: MessageIn, db: Session = Depends(get_db))
         s.title = body.text.strip().replace("\n", " ")[:_TITLE_LEN]
     s.updated_at = datetime.now(timezone.utc)
     db.add(m)
-    db.commit()
+    commit_with_retry(db)
     db.refresh(m)
     return m.as_dict()
 

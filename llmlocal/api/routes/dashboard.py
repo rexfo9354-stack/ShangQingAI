@@ -24,13 +24,32 @@ router = APIRouter()
 
 
 @router.get("/p01/overview")
-def p01(db: Session = Depends(get_db)):
-    return svc.p01_overview(db)
+def p01(
+    industry: str | None = None,
+    market: str | None = None,
+    db: Session = Depends(get_db),
+):
+    """总览（Phase 5：支持行业/市场过滤，market 传市场 code 如 US/GB/EU/GLOBAL）。"""
+    return svc.p01_overview(db, industry=industry, market=market)
 
 
 @router.get("/p02/competitors")
-def p02(db: Session = Depends(get_db)):
-    return svc.p02_competitors(db)
+def p02(
+    industry: str | None = None,
+    market: str | None = None,
+    db: Session = Depends(get_db),
+):
+    """竞品列表（Phase 5：支持行业/市场过滤）。"""
+    return svc.p02_competitors(db, industry=industry, market=market)
+
+
+@router.get("/p02/competitors/{competitor_id}/detail")
+def p02_detail(competitor_id: int, db: Session = Depends(get_db)):
+    """竞品详情（右侧主面板）：站点概览 / 分类结构 / 价格带 / 广告 / 采集通道。"""
+    data = svc.p02_competitor_detail(db, competitor_id)
+    if data is None:
+        raise HTTPException(404, "竞品不存在")
+    return data
 
 
 @router.get("/p02/competitors/{competitor_id}/price-trends")
@@ -44,25 +63,50 @@ def trends_reviews(
     competitor_id: int | None = None,
     product_id: int | None = None,
     days: int = 90,
+    start: str | None = None,
+    end: str | None = None,
     db: Session = Depends(get_db),
 ):
-    """评论数 / 评分趋势（review_snapshots 按日归并）。"""
+    """评论数 / 评分趋势（review_snapshots 按日归并；支持自定义区间）。"""
     from app.services.trends import review_trends
 
-    return review_trends(db, competitor_id=competitor_id, product_id=product_id, days=days)
+    return review_trends(db, competitor_id=competitor_id, product_id=product_id, days=days, start=start, end=end)
 
 
 @router.get("/trends/ads")
-def trends_ads(competitor_id: int | None = None, days: int = 90, db: Session = Depends(get_db)):
-    """广告在投 / 新增趋势（ad_snapshots 按日归并）。"""
+def trends_ads(
+    competitor_id: int | None = None,
+    days: int = 90,
+    start: str | None = None,
+    end: str | None = None,
+    db: Session = Depends(get_db),
+):
+    """广告在投 / 新增趋势（ad_snapshots 按日归并；支持自定义区间）。"""
     from app.services.trends import ad_trends
 
-    return ad_trends(db, competitor_id=competitor_id, days=days)
+    return ad_trends(db, competitor_id=competitor_id, days=days, start=start, end=end)
 
 
 @router.get("/p03/products")
 def p03(competitor_id: int | None = None, store_id: int | None = None, db: Session = Depends(get_db)):
     return svc.p03_products(db, competitor_id=competitor_id, store_id=store_id)
+
+
+@router.get("/p03/sites")
+def p03_sites(db: Session = Depends(get_db)):
+    """全部网站采集状态统计（已采集 / 未采集 / 非 Shopify + 商品条数）。"""
+    return svc.p03_sites(db)
+
+
+@router.get("/p03/sites/{competitor_id}/catalog")
+def p03_site_catalog(competitor_id: int, db: Session = Depends(get_db)):
+    """单站分类目录（右侧抽屉）：分类、商品数、均价与价格带。"""
+    from fastapi import HTTPException
+
+    data = svc.p03_site_catalog(db, competitor_id)
+    if data is None:
+        raise HTTPException(404, "竞品不存在")
+    return data
 
 
 @router.get("/p03/voc-sentiment")
@@ -73,18 +117,82 @@ def p03_voc_sentiment(db: Session = Depends(get_db)):
 
 
 @router.get("/p04/ads")
-def p04(competitor_id: int | None = None, db: Session = Depends(get_db)):
-    return svc.p04_ads(db, competitor_id=competitor_id)
+def p04(
+    competitor_id: int | None = None,
+    channel: str = "",
+    fmt: str = "",
+    country: str = "",
+    active_only: bool = False,
+    db: Session = Depends(get_db),
+):
+    return svc.p04_ads(
+        db,
+        competitor_id=competitor_id,
+        channel=channel,
+        fmt=fmt,
+        country=country,
+        active_only=active_only,
+    )
+
+
+@router.get("/p04/ads/summary")
+def p04_summary(
+    competitor_id: int | None = None,
+    channel: str = "",
+    db: Session = Depends(get_db),
+):
+    return svc.p04_ads_summary(db, competitor_id=competitor_id, channel=channel)
 
 
 @router.get("/p05/voc")
-def p05(competitor_id: int | None = None, product_id: int | None = None, db: Session = Depends(get_db)):
-    return svc.p05_voc(db, competitor_id=competitor_id, product_id=product_id)
+def p05(
+    competitor_id: int | None = None,
+    product_id: int | None = None,
+    category: str = "",
+    sentiment: str | None = None,
+    min_rating: float | None = None,
+    max_rating: float | None = None,
+    start: str | None = None,
+    end: str | None = None,
+    q: str | None = None,
+    sort: str = "review_date",
+    order: str = "desc",
+    limit: int = 200,
+    offset: int = 0,
+    db: Session = Depends(get_db),
+):
+    """VOC：三级范围 + 情感/星级/日期/关键词筛选，汇总与明细同口径。"""
+    return svc.p05_voc(
+        db,
+        competitor_id=competitor_id,
+        product_id=product_id,
+        category=category,
+        sentiment=sentiment,
+        min_rating=min_rating,
+        max_rating=max_rating,
+        start=start,
+        end=end,
+        q_text=q,
+        sort=sort,
+        order=order,
+        limit=limit,
+        offset=offset,
+    )
 
 
 @router.get("/p06/reports")
-def p06(limit: int = 20, db: Session = Depends(get_db)):
-    return svc.p06_reports(db, limit=limit)
+def p06(
+    limit: int = 20,
+    offset: int = 0,
+    report_type: str = "",
+    q: str = "",
+    start: str | None = None,
+    end: str | None = None,
+    db: Session = Depends(get_db),
+):
+    return svc.p06_reports(
+        db, limit=limit, offset=offset, report_type=report_type, q=q, start=start, end=end
+    )
 
 
 # ---- 报告导出（§19.3 #16）：md 直出；html 自包含（内联本地 marked，离线可打开）----

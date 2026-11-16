@@ -19,7 +19,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.config import get_config
@@ -367,6 +367,62 @@ def _scope_conditions(product_id: int | None, competitor_id: int | None) -> list
     return []
 
 
+def category_condition(category: str | None) -> list:
+    """分类范围：命中 product_type，或位于 crawl_collections 分类目录中。"""
+    cat = (category or "").strip()
+    if not cat:
+        return []
+    pids = select(Product.id).where(
+        or_(Product.product_type == cat, Product.crawl_collections.like(f'%"{cat}"%'))
+    )
+    return [Review.product_id.in_(pids)]
+
+
+def _review_filters(
+    sentiment: str | None,
+    min_rating: float | None,
+    max_rating: float | None,
+    start: str | None,
+    end: str | None,
+    q_text: str | None,
+) -> list:
+    """VOC 明细与汇总共用的细粒度条件（情感 / 星级 / 日期 / 关键词）。"""
+    conds: list = []
+    sentiments = [s.strip().lower() for s in (sentiment or "").split(",") if s.strip()]
+    if sentiments:
+        conds.append(func.lower(Review.sentiment).in_(sentiments))
+    if min_rating is not None:
+        conds.append(Review.rating >= int(min_rating))
+    if max_rating is not None:
+        conds.append(Review.rating <= int(max_rating))
+    since = _parse_date(start, end_of_day=False)
+    if since is not None:
+        conds.append(Review.review_date >= since)
+    until = _parse_date(end, end_of_day=True)
+    if until is not None:
+        conds.append(Review.review_date <= until)
+    if q_text and q_text.strip():
+        needle = q_text.strip()
+        conds.append(or_(Review.content.contains(needle), Review.title.contains(needle)))
+    return conds
+
+
+def _parse_date(value: str | None, *, end_of_day: bool) -> datetime | None:
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    if end_of_day and len(value.strip()) <= 10:
+        from datetime import timedelta
+
+        dt = dt + timedelta(days=1) - timedelta(microseconds=1)
+    return dt
+
+
 def run(session: Session, product_id: int | None = None, competitor_id: int | None = None,
         re_analyze: bool = False, limit: int | None = None) -> dict:
     """VOC 分析主入口（断点续跑：默认只处理 analyzed=False 的行；limit 受控单批上限）。"""
@@ -461,15 +517,44 @@ def run(session: Session, product_id: int | None = None, competitor_id: int | No
     return result
 
 
-def aggregate(session: Session, product_id: int | None = None, competitor_id: int | None = None) -> dict:
-    """已打标评论的汇总：主题分布 / 情感计数 / 痛点 TOP（§4.8：重复评论不重复计数）。"""
+def aggregate(
+    session: Session,
+    product_id: int | None = None,
+    competitor_id: int | None = None,
+    competitor_ids: list[int] | None = None,
+    category: str | None = None,
+    sentiment: str | None = None,
+    min_rating: float | None = None,
+    max_rating: float | None = None,
+    start: str | None = None,
+    end: str | None = None,
+    q_text: str | None = None,
+) -> dict:
+    """已打标评论的汇总：主题分布 / 情感计数 / 痛点 TOP（§4.8：重复评论不重复计数）。
+
+    可选细粒度筛选（sentiment / 评分区间 / 评论日期 / 关键词）与明细列表口径一致，
+    保证汇总卡片随筛选联动，而不是始终展示全量。
+    """
     q = select(Review)
     if product_id:
         q = q.where(Review.product_id == product_id)
+    elif competitor_ids:
+        from app.models.competitor import Store
+
+        pids = session.scalars(
+            select(Product.id).where(
+                Product.store_id.in_(
+                    select(Store.id).where(Store.competitor_id.in_(competitor_ids))
+                )
+            )
+        ).all()
+        q = q.where(Review.product_id.in_(pids) if pids else False)
     elif competitor_id:
         from app.models.competitor import Store
         pids = session.scalars(select(Product.id).where(Product.store_id.in_(select(Store.id).where(Store.competitor_id == competitor_id)))).all()
         q = q.where(Review.product_id.in_(pids) if pids else False)
+    q = q.where(*category_condition(category))
+    q = q.where(*_review_filters(sentiment, min_rating, max_rating, start, end, q_text))
     reviews_all = session.scalars(q).all()
 
     # 去重：duplicate 标志行排除；存量已分析行按内容指纹兜底；未分析行只进总量

@@ -2,18 +2,45 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.db import get_db
+from app.models.competitor import Competitor
 from app.models.event import Alert, CompetitorEvent
+from app.models.product import Product
 
 router = APIRouter()
 
 _VALID_STATUS = {"open", "acknowledged", "ignored"}
+_SORT_COLUMNS = {
+    "detected_at": CompetitorEvent.detected_at,
+    "severity": CompetitorEvent.severity,
+    "event_type": CompetitorEvent.event_type,
+    "status": CompetitorEvent.status,
+}
+
+
+def _split_multi(value: str | None) -> list[str]:
+    """多选筛选：逗号分隔（如 severity=critical,high）。"""
+    return [v.strip() for v in (value or "").split(",") if v.strip()]
+
+
+def _parse_dt(value: str | None, *, end_of_day: bool = False) -> datetime | None:
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    if end_of_day and len(value.strip()) <= 10:
+        dt = dt + timedelta(days=1) - timedelta(microseconds=1)
+    return dt
 
 
 @router.get("/competitor-events")
@@ -23,22 +50,64 @@ def list_events(
     event_type: str | None = None,
     severity: str | None = None,
     status: str | None = "open",
+    q: str | None = None,
+    start: str | None = None,
+    end: str | None = None,
+    sort: str = "detected_at",
+    order: str = "desc",
+    offset: int = 0,
     limit: int = 100,
     db: Session = Depends(get_db),
 ):
-    stmt = select(CompetitorEvent).order_by(CompetitorEvent.detected_at.desc()).limit(max(1, min(limit, 500)))
+    """竞品事件列表：支持多选类型/严重度/状态、时间范围、关键词、排序与分页。"""
+    stmt = select(CompetitorEvent)
     if competitor_id is not None:
         stmt = stmt.where(CompetitorEvent.competitor_id == competitor_id)
     if product_id is not None:
         stmt = stmt.where(CompetitorEvent.product_id == product_id)
-    if event_type:
-        stmt = stmt.where(CompetitorEvent.event_type == event_type)
-    if severity:
-        stmt = stmt.where(CompetitorEvent.severity == severity)
-    if status:
-        stmt = stmt.where(CompetitorEvent.status == status)
+    types = _split_multi(event_type)
+    if types:
+        stmt = stmt.where(CompetitorEvent.event_type.in_(types))
+    severities = _split_multi(severity)
+    if severities:
+        stmt = stmt.where(CompetitorEvent.severity.in_(severities))
+    statuses = [s for s in _split_multi(status) if s in _VALID_STATUS]
+    if statuses:
+        stmt = stmt.where(CompetitorEvent.status.in_(statuses))
+    if q and q.strip():
+        stmt = stmt.where(CompetitorEvent.change_summary.contains(q.strip()))
+    since = _parse_dt(start)
+    until = _parse_dt(end, end_of_day=True)
+    if since:
+        stmt = stmt.where(CompetitorEvent.detected_at >= since)
+    if until:
+        stmt = stmt.where(CompetitorEvent.detected_at <= until)
+
+    column = _SORT_COLUMNS.get(sort, CompetitorEvent.detected_at)
+    stmt = stmt.order_by(column.asc() if order == "asc" else column.desc(), CompetitorEvent.id.desc())
+    offset = max(0, offset)
+    stmt = stmt.offset(offset).limit(max(1, min(limit, 500)))
     rows = db.scalars(stmt).all()
-    return [e.as_dict() for e in rows]
+    out = [e.as_dict() for e in rows]
+    _enrich_events(db, out)
+    return out
+
+
+def _enrich_events(db: Session, rows: list[dict]) -> None:
+    """补充商品标题 / 竞品名称，避免前端只看到裸 ID。"""
+    product_ids = sorted({r["product_id"] for r in rows if r.get("product_id")})
+    competitor_ids = sorted({r["competitor_id"] for r in rows if r.get("competitor_id")})
+    products = {
+        p.id: p.title or ""
+        for p in db.scalars(select(Product).where(Product.id.in_(product_ids))).all()
+    } if product_ids else {}
+    competitors = {
+        c.id: (c.name or c.domain or "")
+        for c in db.scalars(select(Competitor).where(Competitor.id.in_(competitor_ids))).all()
+    } if competitor_ids else {}
+    for r in rows:
+        r["product_title"] = products.get(r.get("product_id"), "")
+        r["competitor_name"] = competitors.get(r.get("competitor_id"), "")
 
 
 @router.get("/competitor-events/{event_id}")

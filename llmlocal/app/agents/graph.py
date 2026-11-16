@@ -1,8 +1,12 @@
-"""Agent 编排：Router + LangGraph；环境无 LangGraph 时退化为顺序管线。"""
+"""Agent 编排：Router + LangGraph 条件边；环境无 LangGraph 时退化为顺序管线。"""
 
 from __future__ import annotations
 
+import contextvars
 import json
+import logging
+import uuid
+from typing import Any, TypedDict
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -11,10 +15,22 @@ from app.agents import (ads_agent, industry_agent, opportunity_agent, pricing_ag
 from app.models.product import Product
 from app.agents.base import llm_json, md_list, md_section
 from app.config import get_config
+from app.agents import tools as agent_tools
 from app.services import dashboard
 from app.services import embeddings as emb_svc
 
+log = logging.getLogger(__name__)
+_SESSION: contextvars.ContextVar = contextvars.ContextVar("cr_agent_session", default=None)
+_ON_STEP: contextvars.ContextVar = contextvars.ContextVar("cr_on_step", default=None)
+_compiled_direct = None
+_compiled_hitl = None
+_hitl_saver = None
+
+TOOL_INTENTS = {"product", "pricing", "review", "ads", "seo", "opportunity", "search", "report", "select", "translate"}
+
 KEYWORD_INTENTS = [
+    (("翻译", "译成", "translate"), "translate"),
+    (("选品", "智能选品"), "select"),
     (("广告", "ads", "素材", "投放", "ATC", "推广"), "ads"),
     (("价格", "定价", "折扣", "促销", "套餐", "预算"), "pricing"),
     (("评论", "评价", "reviews", "痛点", "vocs", "售后"), "review"),
@@ -42,7 +58,7 @@ def route_intent(session: Session, question: str) -> dict:
     payload = {"user_input": question}
     default = {"intent": "report", "targets": [], "params": {}}
     kw = _keyword_intent(question)
-    valid = {"overview", "competitor_discovery", "product", "pricing", "review", "ads", "seo", "opportunity", "report", "status", "industry", "search"}
+    valid = {"overview", "competitor_discovery", "product", "pricing", "review", "ads", "seo", "opportunity", "report", "status", "industry", "search", "translate", "select"}
     try:
         result = llm_json("router", payload, default, model=None)
         if isinstance(result, dict) and result.get("intent") in valid:
@@ -67,6 +83,8 @@ def _agent_for(intent: str):
         "opportunity": opportunity_agent.run,
         "industry": industry_agent.run,
         "search": lambda *_a, **_k: {},  # 实际走下方 emb_svc 分支，占位避免「未实现意图」拦截
+        "translate": lambda *_a, **_k: {},
+        "select": lambda *_a, **_k: {},
         "report": None,
         "overview": None,
         "status": None,
@@ -86,6 +104,8 @@ INTENT_LABELS = {
     "opportunity": "机会分析",
     "industry": "行业情报",
     "search": "语义搜索",
+    "translate": "文案翻译",
+    "select": "智能选品",
     "report": "报告生成",
     "status": "状态查询",
 }
@@ -99,6 +119,8 @@ _AGENT_DISPLAY = {
     "opportunity": "Opportunity Agent",
     "industry": "Industry Agent",
     "search": "Search Agent",
+    "translate": "Translate Agent",
+    "select": "Selection Agent",
     "report": "Report Agent",
 }
 
@@ -235,9 +257,9 @@ def _build_answer(intent: str, result: dict) -> str:
 class Runner:
     """顺序管线（LangGraph 不可用时）。"""
 
-    def run(self, session: Session, question: str) -> dict:
+    def run(self, session: Session, question: str, on_step=None) -> dict:
         route = {**route_intent(session, question), "question": question}
-        answer, steps = self.execute_traced(session, route)
+        answer, steps = self.execute_traced(session, route, on_step=on_step)
         return {"question": question, "intent": route["intent"], "params": route.get("params", {}),
                 "answer_md": answer, "mode": "pipeline", "steps": steps}
 
@@ -260,10 +282,34 @@ class Runner:
         if intent == "overview":
             emit("Dashboard", "聚合 P01 总览数据（程序计算 [C]）")
             return json.dumps(dashboard.p01_overview(session), ensure_ascii=False, indent=2, default=str), steps
+        if intent == "translate":
+            cached = agent_tools.find_tool(route.get("tool_results") or [], "translate_copy")
+            data = cached or agent_tools.translate_copy(route.get("question", ""), agent_tools.parse_target_lang(route.get("question", "")))
+            emit("Translate Agent", f"引擎 {data.get('engine')} · 目标 {data.get('target')}")
+            body = data.get("text") or ""
+            note = "" if data.get("available") else f"\n\n> 模型不可用，原文原样返回：{data.get('detail', '')}"
+            return f"# 文案翻译\n\n{body}{note}", steps
+        if intent == "select":
+            cached = agent_tools.find_tool(route.get("tool_results") or [], "select_products")
+            budget = agent_tools.parse_budget(route.get("question", ""))
+            data = cached or agent_tools.select_products(session, budget=budget)
+            emit("Selection Agent", f"候选 {data.get('candidates', len(data.get('items') or []))} · 返回 {len(data.get('items') or [])}")
+            lines = ["# 智能选品", ""]
+            if data.get("budget") is not None:
+                lines.append(f"预算上限：{data['budget']}")
+            if not data.get("items"):
+                lines.append("预算内没有在售商品。")
+            for row in data.get("items") or []:
+                why = "；".join(row.get("reasons") or [])
+                lines.append(f"- **{row['title']}** · {row['score']} 分 · ${row['price']} · {why}")
+            return "\n".join(lines), steps
         if intent == "report":
             result = report_agent.run(session, question=route.get("question", ""))
             emit("Report Agent", _step_detail(intent, result))
-            return result.get("markdown", "（无报告）"), steps
+            md = result.get("markdown", "（无报告）")
+            if route.get("evidence"):
+                md += "\n\n## 检索证据\n\n" + route["evidence"]
+            return md, steps
         fn = _agent_for(intent)
         if fn is None:
             return f"未实现意图: {intent}", steps
@@ -302,54 +348,223 @@ class Runner:
         return _build_answer(intent, result), steps
 
 
-def run_analysis(session: Session, question: str) -> dict:
-    """统一入口：优先 LangGraph，其次顺序管线。"""
-    route = route_intent(session, question)
+class GState(TypedDict, total=False):
+    question: str
+    intent: str
+    params: dict
+    plan: list
+    tool_trace: list
+    evidence: str
+    answer_md: str
+    steps: list
+    require_approval: bool
+    approved: bool
 
+
+def _emit(step: dict) -> None:
+    cb = _ON_STEP.get()
+    if cb is None:
+        return
     try:
-        if get_config().use_langgraph:
-            from typing import TypedDict
-            from langgraph.graph import END, START, StateGraph
-
-            class GState(TypedDict, total=False):
-                question: str
-                route: dict
-                session: object
-                answer_md: str
-                steps: list
-
-            graph = StateGraph(GState)
-            graph.add_node("router", _node_router)
-            graph.add_node("execute", _node_execute)
-            graph.add_edge(START, "router")
-            graph.add_edge("router", "execute")
-            graph.add_edge("execute", END)
-            compiled = graph.compile()
-        else:
-            compiled = None
+        cb(step)
     except Exception:
-        compiled = None
-
-    if compiled is not None:
-        try:
-            final = compiled.invoke({"question": question, "route": route, "session": session, "answer_md": "", "steps": []},
-                                    config={"recursion_limit": 20})
-            mode = "langgraph"
-            return {"question": question, "intent": route["intent"], "params": route.get("params", {}),
-                    "answer_md": final.get("answer_md", ""), "mode": mode, "steps": final.get("steps", [])}
-        except Exception:
-            pass  # 回退顺序管线
-
-    return Runner().run(session, question)
+        log.debug("on_step 回调失败", exc_info=True)
 
 
-def _node_router(state: dict) -> dict:
-    state["route"] = {**route_intent(state.get("session"), state.get("question", "")),
-                      "question": state.get("question", "")}
-    return {"route": state["route"]}
+def _node_router(state: GState) -> dict:
+    route = route_intent(_SESSION.get(), state.get("question", ""))
+    step = {"agent": "Router Agent", "status": "ok", "detail": f"意图：{INTENT_LABELS.get(route['intent'], route['intent'])}"}
+    _emit(step)
+    return {"intent": route["intent"], "params": route.get("params") or {}, "steps": [step]}
 
 
-def _node_execute(state: dict) -> dict:
-    session = state.get("session")
-    answer, steps = Runner().execute_traced(session, state.get("route", {}))
-    return {"answer_md": answer, "steps": steps}
+def _node_retrieve(state: GState) -> dict:
+    trace = agent_tools.run_tool_round(_SESSION.get(), state.get("question", ""), state.get("intent") or "report")
+    evidence = agent_tools.format_evidence(trace["results"])
+    names = "、".join(c["name"] for c in trace["calls"]) or "无"
+    step = {"agent": "Tool Agent", "status": "ok", "detail": f"{trace['planned_by']} · {names}"}
+    _emit(step)
+    return {
+        "plan": [c["name"] for c in trace["calls"]],
+        "tool_trace": trace["results"],
+        "evidence": evidence,
+        "steps": list(state.get("steps") or []) + [step],
+    }
+
+
+def _node_gate(state: GState) -> dict:
+    from langgraph.types import interrupt
+
+    if not state.get("require_approval"):
+        return {"approved": True}
+    decision = interrupt({
+        "kind": "report_approval",
+        "intent": state.get("intent"),
+        "question": (state.get("question") or "")[:200],
+        "preview": (state.get("evidence") or "")[:400],
+    })
+    approved = bool(decision.get("approved")) if isinstance(decision, dict) else bool(decision)
+    step = {"agent": "Human", "status": "ok" if approved else "rejected", "detail": "人工确认通过" if approved else "人工驳回"}
+    _emit(step)
+    return {"approved": approved, "steps": list(state.get("steps") or []) + [step]}
+
+
+def _node_specialist(state: GState) -> dict:
+    route = {
+        "intent": state.get("intent") or "report",
+        "params": state.get("params") or {},
+        "question": state.get("question") or "",
+        "tool_results": state.get("tool_trace") or [],
+        "evidence": state.get("evidence") or "",
+    }
+    answer, exec_steps = Runner().execute_traced(_SESSION.get(), route)
+    extra = exec_steps[1:] if exec_steps and exec_steps[0].get("agent") == "Router Agent" else exec_steps
+    for step in extra:
+        _emit(step)
+    if state.get("evidence") and route["intent"] not in {"report", "translate", "select"}:
+        answer += "\n\n## 工具检索\n\n" + state["evidence"]
+    return {"answer_md": answer, "steps": list(state.get("steps") or []) + extra}
+
+
+def _node_reject(state: GState) -> dict:
+    return {
+        "answer_md": "报告未生成：已驳回，或仍在等待人工确认。",
+        "approved": False,
+        "steps": list(state.get("steps") or []),
+    }
+
+
+def _after_router(state: GState) -> str:
+    if state.get("intent") in TOOL_INTENTS:
+        return "retrieve"
+    return "specialist"
+
+
+def _after_retrieve(state: GState) -> str:
+    if state.get("intent") == "report" and state.get("require_approval"):
+        return "gate"
+    return "specialist"
+
+
+def _after_gate(state: GState) -> str:
+    if state.get("approved"):
+        return "specialist"
+    return "reject"
+
+
+def _build_compiled(checkpointer=None):
+    from langgraph.graph import END, START, StateGraph
+
+    graph = StateGraph(GState)
+    graph.add_node("router", _node_router)
+    graph.add_node("retrieve", _node_retrieve)
+    graph.add_node("gate", _node_gate)
+    graph.add_node("specialist", _node_specialist)
+    graph.add_node("reject", _node_reject)
+    graph.add_edge(START, "router")
+    graph.add_conditional_edges("router", _after_router, {"retrieve": "retrieve", "specialist": "specialist"})
+    graph.add_conditional_edges("retrieve", _after_retrieve, {"gate": "gate", "specialist": "specialist"})
+    graph.add_conditional_edges("gate", _after_gate, {"specialist": "specialist", "reject": "reject"})
+    graph.add_edge("specialist", END)
+    graph.add_edge("reject", END)
+    return graph.compile(checkpointer=checkpointer)
+
+
+def _direct_graph():
+    global _compiled_direct
+    if _compiled_direct is None:
+        _compiled_direct = _build_compiled()
+    return _compiled_direct
+
+
+def _hitl_graph():
+    global _compiled_hitl, _hitl_saver
+    if _compiled_hitl is None:
+        from langgraph.checkpoint.memory import InMemorySaver
+
+        _hitl_saver = InMemorySaver()
+        _compiled_hitl = _build_compiled(_hitl_saver)
+    return _compiled_hitl
+
+
+def _pack(question: str, final: dict, *, mode: str, thread_id: str | None, status: str, interrupt: Any = None) -> dict:
+    return {
+        "question": question,
+        "intent": final.get("intent"),
+        "params": final.get("params") or {},
+        "answer_md": final.get("answer_md", ""),
+        "mode": mode,
+        "steps": final.get("steps") or [],
+        "tool_trace": final.get("tool_trace") or [],
+        "plan": final.get("plan") or [],
+        "thread_id": thread_id,
+        "status": status,
+        "interrupt": interrupt,
+    }
+
+
+def _interrupt_value(compiled, config) -> Any | None:
+    try:
+        snap = compiled.get_state(config)
+    except Exception:
+        return None
+    interrupts = list(getattr(snap, "interrupts", ()) or ())
+    if interrupts:
+        return getattr(interrupts[0], "value", interrupts[0])
+    if getattr(snap, "next", None):
+        return {"kind": "report_approval"}
+    return None
+
+
+def run_analysis(session: Session, question: str, on_step=None, require_approval: bool = False, thread_id: str | None = None) -> dict:
+    """统一入口：LangGraph 条件边（检索工具 / 报告人工确认），失败时退回顺序管线。"""
+    if not get_config().use_langgraph:
+        out = Runner().run(session, question, on_step=on_step)
+        out["status"] = "completed"
+        return out
+    try:
+        compiled = _hitl_graph() if require_approval else _direct_graph()
+    except Exception:
+        log.exception("LangGraph 编译失败，退回顺序管线")
+        out = Runner().run(session, question, on_step=on_step)
+        out["status"] = "completed"
+        return out
+
+    tid = thread_id or uuid.uuid4().hex
+    config: dict[str, Any] = {"recursion_limit": 20}
+    if require_approval:
+        config["configurable"] = {"thread_id": tid}
+    session_token = _SESSION.set(session)
+    step_token = _ON_STEP.set(on_step)
+    try:
+        final = compiled.invoke(
+            {"question": question, "require_approval": require_approval, "steps": [], "approved": not require_approval},
+            config=config,
+        )
+        pending = _interrupt_value(compiled, config) if require_approval else None
+        if pending is not None:
+            return _pack(question, final or {}, mode="langgraph", thread_id=tid, status="pending_approval", interrupt=pending)
+        return _pack(question, final or {}, mode="langgraph", thread_id=tid if require_approval else None, status="completed")
+    except Exception:
+        log.exception("LangGraph 执行失败，退回顺序管线")
+        return {**Runner().run(session, question, on_step=on_step), "status": "completed"}
+    finally:
+        _SESSION.reset(session_token)
+        _ON_STEP.reset(step_token)
+
+
+def resume_analysis(session: Session, thread_id: str, approved: bool) -> dict:
+    """从报告确认断点继续。通过才执行 Report Agent。"""
+    compiled = _hitl_graph()
+    from langgraph.types import Command
+
+    config = {"configurable": {"thread_id": thread_id}, "recursion_limit": 20}
+    session_token = _SESSION.set(session)
+    step_token = _ON_STEP.set(None)
+    try:
+        final = compiled.invoke(Command(resume=approved), config=config)
+    finally:
+        _SESSION.reset(session_token)
+        _ON_STEP.reset(step_token)
+    status = "completed" if approved else "rejected"
+    return _pack("", final or {}, mode="langgraph", thread_id=thread_id, status=status)

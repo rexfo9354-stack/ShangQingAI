@@ -76,6 +76,8 @@ class AppConfig:
     crawler_html_fallback_enabled: bool
     crawler_html_fallback_limit: int
     crawler_html_fallback_minutes: int
+    # 非 Shopify 站点（sitemap / 分类页 / JSON-LD）逐商品抓取间隔（秒）
+    crawler_nonshopify_delay: float
 
     # --- Phase 5–8 平台 Connector（§7）---
     connector_feed_dir: str
@@ -130,6 +132,10 @@ class AppConfig:
     meta_access_token: str
     meta_graph_version: str
     pop_default_geo: str
+
+    # TikTok Creative Center（无公开 API，走 Serper / SERPAPI 代理搜索）
+    tiktok_api_key: str  # 可选：TikTok Marketing API（白名单）；留空时走 Serper 代理
+    tiktok_api_url: str  # Creative Center 爬取入口（可选）
 
     # Google Ads / Keyword Planner
     google_ads_developer_token: str
@@ -247,6 +253,7 @@ class AppConfig:
             crawler_html_fallback_enabled=_env_bool("CRAWLER_HTML_FALLBACK_ENABLED", True),
             crawler_html_fallback_limit=max(0, _env_int("CRAWLER_HTML_FALLBACK_LIMIT", 20)),
             crawler_html_fallback_minutes=max(1, _env_int("CRAWLER_HTML_FALLBACK_MINUTES", 60)),
+            crawler_nonshopify_delay=max(0.0, float(os.environ.get("CRAWLER_NONSHOPIFY_DELAY", "0.4"))),
             # Phase 5–8：Shopify 保持在线；其余平台默认关闭，配置后按离线快照/官方 API 接入
             connector_feed_dir=os.environ.get("CONNECTOR_FEED_DIR", "data/connector_feeds"),
             industry_feed_dir=os.environ.get("INDUSTRY_FEED_DIR", "data/industry_feeds"),
@@ -292,6 +299,8 @@ class AppConfig:
             meta_access_token=os.environ.get("META_ACCESS_TOKEN", ""),
             meta_graph_version=os.environ.get("META_GRAPH_VERSION", "v21.0"),
             pop_default_geo=os.environ.get("POP_DEFAULT_GEO", "US"),
+            tiktok_api_key=os.environ.get("TIKTOK_API_KEY", ""),
+            tiktok_api_url=os.environ.get("TIKTOK_API_URL", "https://ads.tiktok.com/business/creativecenter/"),
             google_ads_developer_token=os.environ.get("GOOGLE_ADS_DEVELOPER_TOKEN", ""),
             google_ads_client_id=os.environ.get("GOOGLE_ADS_CLIENT_ID", ""),
             google_ads_client_secret=os.environ.get("GOOGLE_ADS_CLIENT_SECRET", ""),

@@ -123,6 +123,30 @@ def test_rate_limit_reason_of_second_store_keeps_first_success(stores, monkeypat
 
 
 @pytest.mark.parametrize("stores", [True], indirect=True)
+def test_store_being_crawled_is_skipped(stores, monkeypatch):
+    """全店采集中：价格监测跳过该店，避免并发 upsert 同一批商品。"""
+    s1, s2 = stores
+    from app.services import crawl_guard
+
+    calls: list[str] = []
+
+    def fake_sync(session, store):
+        calls.append(store.url)
+        return {"total_raw": 1, "synced": 1, "failed": 0, "reason": ""}
+
+    monkeypatch.setattr(pm, "sync_shopify_store_prices", fake_sync)
+    crawl_guard.mark_crawling(s1.id)
+    try:
+        stats = pm.run_price_monitor()
+    finally:
+        crawl_guard.clear_crawling(s1.id)
+
+    assert calls == [s2.url]
+    assert stats["skipped"] == 1
+    assert pm._STATE["stores"][str(s1.id)]["last_reason"] == "crawling"
+
+
+@pytest.mark.parametrize("stores", [True], indirect=True)
 def test_rate_limited_store_uses_fallback_channel(stores, monkeypatch):
     """products.json 429 后走 suggest/HTML 兜底，价格仍有更新。"""
     s1, s2 = stores

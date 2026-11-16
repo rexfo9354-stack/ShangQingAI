@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 
 from app.config import get_config
 from app.crawler.client import make_client
-from app.models.competitor import Competitor, Store
+from app.models.competitor import Category, Competitor, Store
 from app.models.product import PriceEvent, Product, ProductSnapshot, Variant
 from app.models.review import Review
 from app.processors.normalize import normalize_product
@@ -24,6 +24,22 @@ log = logging.getLogger(__name__)
 _cfg = get_config()
 
 SHOPIFY_DETECT_ENDPOINTS = ("/products.json", "/storefronts.json", "/collections.json")
+
+# 站点内部/聚合型 collection（排除券、全员促销、全店商品等），不作为分类目录
+_NOISE_COLLECTION_RE = re.compile(
+    r"(exclude|excluding|gift card|employee|upsell|wismo|do not (delete|publish|activate)|"
+    r"勿动|home page|out of stock|full price|discount code|creator gift|all products|all product|"
+    r"all except|shop all|best sellers|trending now|cozy earth general|markdown|hidden|"
+    r"internal|test collection)",
+    re.I,
+)
+
+# 属性 facet（颜色/尺码/风格/配送/价格区间）不是商品分类：按 handle 前缀识别
+_FACET_COLLECTION_RE = re.compile(
+    r"^(colour[_-]|color[_-]|select-size|size[_-]|finish[_-]|style[_-]|delivery-time[_-]|"
+    r"gender[_-]|material[_-]|price[_-]|under-|over-|new-for-|select-)",
+    re.I,
+)
 
 
 def is_shopify(url: str) -> tuple[bool, str]:
@@ -287,8 +303,8 @@ def analyze_shopify_store_catalog(url: str) -> dict:
     }
 
 
-def fetch_collection_products_json(base: str, handle: str) -> list[dict]:
-    """拉取单个 collection 下全部 products.json 分页。"""
+def fetch_collection_products_json(base: str, handle: str, max_items: int = 0) -> list[dict]:
+    """拉取单个 collection 下的 products.json 分页；max_items > 0 时提前截断。"""
     out: list[dict] = []
     handle = (handle or "").strip()
     root = (base or "").rstrip("/")
@@ -309,6 +325,8 @@ def fetch_collection_products_json(base: str, handle: str) -> list[dict]:
                 if not isinstance(items, list) or not items:
                     break
                 out.extend(items)
+                if max_items and len(out) >= max_items:
+                    return out[:max_items]
                 if len(items) < limit:
                     break
                 page += 1
@@ -316,6 +334,159 @@ def fetch_collection_products_json(base: str, handle: str) -> list[dict]:
             log.warning("collection products 拉取失败 %s/%s page=%s: %s", root, handle, page, exc)
             break
     return out
+
+
+def sync_store_categories(
+    session: Session,
+    store: Store,
+    base: str = "",
+    *,
+    max_collections: int = 80,
+    max_products_per_collection: int = 250,
+) -> dict:
+    """把 Shopify 前台 collections 落库到 categories，并回填商品所属分类。
+
+    - 分类数来自 /collections.json（name/handle/商品数/URL），不受商品采集范围影响；
+    - 商品归属按 /collections/{handle}/products.json 前 N 个 SKU 建立映射，
+      写入 products.crawl_collections；超出上限的分类/商品如实标记 truncated。
+    """
+    root = (base or store.url or "").strip().rstrip("/")
+    counts: dict = {
+        "collections_total": 0,
+        "collections_synced": 0,
+        "products_mapped": 0,
+        "truncated": False,
+        "reason": "",
+    }
+    if not root:
+        counts["reason"] = "no_url"
+        return counts
+    raw_cols = fetch_collections_json(root)
+    total_products = int(
+        session.scalar(
+            select(func.count()).select_from(Product).where(Product.store_id == store.id)
+        )
+        or 0
+    )
+    cols: list[dict] = []
+    seen_titles: set[str] = set()
+    for col in raw_cols:
+        title = str(col.get("title") or "").strip()
+        handle = str(col.get("handle") or "").strip()
+        if not title or handle in ("frontpage", "all"):
+            continue
+        if _NOISE_COLLECTION_RE.search(title) or _NOISE_COLLECTION_RE.search(handle):
+            continue
+        if _FACET_COLLECTION_RE.search(handle):
+            continue
+        # 聚合型 collection（覆盖全店 70% 以上商品）不算分类
+        if total_products and int(col.get("products_count") or 0) > total_products * 0.7:
+            continue
+        key = title.lower()
+        if key in seen_titles:
+            continue
+        seen_titles.add(key)
+        cols.append(col)
+    counts["collections_total"] = len(cols)
+    if not cols:
+        counts["reason"] = "no_collections"
+        return counts
+    cols.sort(key=lambda c: int(c.get("products_count") or 0), reverse=True)
+    if len(cols) > max_collections:
+        cols = cols[:max_collections]
+        counts["truncated"] = True
+
+    fetched: list[tuple[str, str, int]] = []
+    membership: dict[str, list[str]] = {}
+    for col in cols:
+        title = str(col.get("title") or "").strip()[:200]
+        handle = str(col.get("handle") or "").strip()[:200]
+        if not title or not handle:
+            continue
+        raws = fetch_collection_products_json(root, handle, max_items=max_products_per_collection)
+        for raw in raws:
+            ext = str(raw.get("id") or "")
+            if not ext:
+                continue
+            names = membership.setdefault(ext, [])
+            if title not in names:
+                names.append(title)
+        hinted = col.get("products_count")
+        fetched.append(
+            (handle, title, int(hinted) if hinted is not None else len(raws))
+        )
+
+    # 先把网络请求全部做完，再集中写库：避免长时间持写锁导致 database is locked
+    last_exc: Exception | None = None
+    for attempt in range(4):
+        try:
+            existing = {
+                (c.slug or ""): c
+                for c in session.scalars(
+                    select(Category).where(Category.store_id == store.id)
+                ).all()
+            }
+            for key, cat in list(existing.items()):
+                if _NOISE_COLLECTION_RE.search(cat.name or "") or _NOISE_COLLECTION_RE.search(
+                    cat.slug or ""
+                ):
+                    session.delete(cat)
+                    existing.pop(key, None)
+                elif _FACET_COLLECTION_RE.search(cat.slug or ""):
+                    session.delete(cat)
+                    existing.pop(key, None)
+            for handle, title, count in fetched:
+                cat = existing.get(handle)
+                if cat is None:
+                    cat = Category(store_id=store.id, slug=handle)
+                    session.add(cat)
+                    existing[handle] = cat
+                cat.name = title
+                cat.url = f"{root}/collections/{handle}"[:500]
+                cat.product_count = count
+            counts["products_mapped"] = 0
+            if fetched:
+                for prod in session.scalars(
+                    select(Product).where(Product.store_id == store.id)
+                ).all():
+                    try:
+                        current = json.loads(prod.crawl_collections or "[]")
+                    except (TypeError, ValueError):
+                        current = []
+                    if not isinstance(current, list):
+                        current = []
+                    current = [str(n) for n in current if str(n).strip() and not _NOISE_COLLECTION_RE.search(str(n))]
+                    names = membership.get(str(prod.external_id)) or current
+                    if not names and (prod.product_type or "").strip():
+                        # 未命中分类目录的商品用商品类型回填，避免分类覆盖率为 0
+                        names = [prod.product_type.strip()]
+                    prod.crawl_collections = json.dumps(names, ensure_ascii=False)
+                    if membership.get(str(prod.external_id)):
+                        counts["products_mapped"] += 1
+            session.commit()
+            counts["collections_synced"] = len(fetched)
+            return counts
+        except OperationalError as exc:
+            session.rollback()
+            last_exc = exc
+            time.sleep(0.6 * (attempt + 1))
+    counts["reason"] = "db_locked"
+    counts["error"] = str(last_exc)
+    return counts
+
+
+def _sync_categories_safe(session: Session, store: Store, base: str = "") -> dict:
+    """分类同步失败不影响商品采集：先提交释放读事务，再单独拦截异常。"""
+    try:
+        session.commit()
+    except Exception:
+        session.rollback()
+    try:
+        return sync_store_categories(session, store, base)
+    except Exception as exc:
+        session.rollback()
+        log.warning("分类同步失败 store=%s: %s", store.url, exc)
+        return {"reason": "failed", "error": str(exc)}
 
 
 def fetch_products_for_collection_handles(
@@ -653,6 +824,16 @@ class _PlaywrightReviewSession:
 def upsert_product(session: Session, store: Store, raw: dict) -> Product:
     ext = str(raw["external_id"])
     prod = session.scalar(select(Product).where(Product.store_id == store.id, Product.external_id == ext))
+    if prod is None:
+        # 429 兜底建档写入的是 handle:<handle> 临时 external_id：按 handle 复用并纠正
+        prod = session.scalar(
+            select(Product).where(
+                Product.store_id == store.id,
+                Product.external_id == f"handle:{raw['handle']}",
+            )
+        )
+        if prod is not None:
+            prod.external_id = ext
     now = datetime.now(timezone.utc)
 
     def _dt(s):
@@ -708,7 +889,7 @@ def upsert_product(session: Session, store: Store, raw: dict) -> Product:
     prod.status = "active"
     session.flush()
 
-    if changed_price:
+    if changed_price and float(raw["price"]) > 0:
         session.add(PriceEvent(product_id=prod.id, price=float(raw["price"]), compare_at_price=raw["compare_at_price"], currency=raw["currency"], observed_at=now))
 
     _maybe_write_snapshot(session, prod, raw, now)
@@ -754,6 +935,9 @@ def _maybe_write_snapshot(session: Session, prod: Product, raw: dict, now: datet
     from app.processors.snapshot import should_write_snapshot
 
     cfg = get_config()
+    # 价格未公开（非 Shopify 商品页无 JSON-LD 价格）不写 0 元快照，避免污染价格走势
+    if float(raw.get("price") or 0) <= 0 and not raw.get("compare_at_price"):
+        return False
     available = bool(raw.get("variants") and any(v["available"] for v in raw["variants"]))
     title_hash = hashlib_hex(prod.title)
     description_hash = hashlib_hex(prod.description)
@@ -877,22 +1061,50 @@ def sync_shopify_store_prices(session: Session, store: Store, max_products: int 
     return counts
 
 
-def _commit_session_with_retry(session: Session, *, attempts: int = 10) -> None:
-    """SQLite 并发写时重试 commit，避免 database is locked 毒化 Session。"""
-    last: Exception | None = None
-    for i in range(max(1, attempts)):
-        try:
-            session.commit()
-            return
-        except OperationalError as exc:
-            last = exc
-            session.rollback()
-            msg = str(exc).lower()
-            if "locked" not in msg and "busy" not in msg:
-                raise
-            time.sleep(min(2.0, 0.12 * (i + 1)))
-    if last:
-        raise last
+def _commit_session_with_retry(session: Session, *, attempts: int = 20) -> None:
+    """提交；锁冲突时 rollback 后抛出，由调用方按失败记账（无法安全重放对象）。"""
+    from app.db import commit_with_retry
+
+    commit_with_retry(session, attempts=attempts)
+
+
+def _refresh_comp_product_count(session: Session, store: Store) -> int:
+    """按库内 active 商品数刷新竞品的 product_count，返回最新值。"""
+    comp = session.get(Competitor, store.competitor_id) if store.competitor_id else None
+    if comp is None:
+        return 0
+    comp.product_count = int(
+        session.scalar(
+            select(func.count())
+            .select_from(Product)
+            .where(Product.store_id == store.id, Product.status == "active")
+        )
+        or 0
+    )
+    return comp.product_count
+
+
+def _apply_rate_limit_fallback(session: Session, store: Store) -> dict:
+    """products.json 被 429 时的降级：先更新存量价格，空店再用 sitemap 建档。"""
+    from app.crawler.shopify_fallback import seed_catalog_via_fallback, sync_store_prices_via_fallback
+
+    limit = int(getattr(_cfg, "crawler_html_fallback_limit", 0) or 0)
+    if not getattr(_cfg, "crawler_html_fallback_enabled", False) or limit <= 0:
+        return {"reason": "fallback_disabled"}
+    out: dict = {}
+    try:
+        out["prices"] = sync_store_prices_via_fallback(session, store, limit=limit)
+    except OperationalError:
+        session.rollback()
+        out["prices"] = {"reason": "db_locked"}
+    try:
+        # 每轮继续补建尚未入库的 handle（已存在的会跳过，无新增时快速返回 no_new）
+        out["catalog"] = seed_catalog_via_fallback(session, store, limit=limit)
+    except OperationalError:
+        session.rollback()
+        out["catalog"] = {"reason": "db_locked"}
+    session.commit()
+    return out
 
 
 def crawl_shopify_store(
@@ -909,6 +1121,7 @@ def crawl_shopify_store(
     """执行全店采集并落库；可选每个 SKU 同步 Playwright 翻页抓评论。"""
     handles = [h.strip() for h in (collection_handles or []) if (h or "").strip()]
     memberships: dict[str, list[str]] = {}
+    reason = ""
     if handles:
         base_resolved = resolve_shopify_store_url(store.url or "")
         raw_list, memberships = fetch_products_for_collection_handles(
@@ -918,7 +1131,7 @@ def crawl_shopify_store(
         )
         base = base_resolved.rstrip("/")
     else:
-        raw_list, base = fetch_products_json_resolved(store.url or "")
+        raw_list, base, reason = fetch_products_json_resolved_with_reason(store.url or "")
     if base and (store.url or "").rstrip("/") != base:
         log.info("采集使用解析后店铺 URL: %s", base)
         store.url = base
@@ -931,13 +1144,24 @@ def crawl_shopify_store(
         "fetch_reviews": bool(fetch_reviews),
         "store_url": base,
         "collection_handles": handles,
+        "reason": reason,
     }
     if not raw_list:
-        counts["hint"] = (
-            "所选分类下无商品 · 请检查勾选分类或取消勾选改为全店"
-            if handles
-            else "products.json 无数据 · 请确认 Shopify 及 www/根域名"
-        )
+        if reason == "rate_limited":
+            counts["fallback"] = _apply_rate_limit_fallback(session, store)
+            counts["active_products"] = _refresh_comp_product_count(session, store)
+            _commit_session_with_retry(session)
+            counts["hint"] = (
+                "products.json 被限流（429）· 已改走 sitemap/suggest 兜底；"
+                "价格与部分商品仍会更新，恢复全量需更换出口 IP（CRAWLER_PROXY_URL）"
+            )
+        else:
+            counts["hint"] = (
+                "所选分类下无商品 · 请检查勾选分类或取消勾选改为全店"
+                if handles
+                else "products.json 无数据 · 请确认 Shopify 及 www/根域名"
+            )
+        counts["categories"] = _sync_categories_safe(session, store, base)
         return counts
     limit = max(0, int(max_products or 0)) or int(_cfg.crawler_max_products or 0) or 0
     review_max_pages = max(1, min(int(review_max_pages or 15), 30))
@@ -1018,17 +1242,11 @@ def crawl_shopify_store(
         store.source = "shopify_crawl"
     session.flush()
 
+    counts["categories"] = _sync_categories_safe(session, store, base)
+
     comp = session.get(Competitor, store.competitor_id) if store.competitor_id else None
     if comp is not None:
-        total = int(
-            session.scalar(
-                select(func.count())
-                .select_from(Product)
-                .where(Product.store_id == store.id, Product.status == "active")
-            )
-            or 0
-        )
-        comp.product_count = total
+        _refresh_comp_product_count(session, store)
     _commit_session_with_retry(session)
 
     counts["active_products"] = comp.product_count if comp else counts["upserted"]

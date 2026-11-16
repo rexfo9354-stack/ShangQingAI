@@ -61,6 +61,8 @@ class Review(Base):
             "rating": self.rating,
             "title": self.title,
             "content": self.content,
+            "country": self.country,
+            "review_date": self.review_date.isoformat() if self.review_date else None,
             "sentiment": self.sentiment,
             "topic": self.topic,
             "subtopic": self.subtopic,

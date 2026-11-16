@@ -16,9 +16,10 @@ from typing import Any
 from sqlalchemy import select
 
 from app.config import get_config
-from app.crawler.shopify import sync_shopify_store_prices
+from app.crawler.shopify import _commit_session_with_retry, sync_shopify_store_prices
 from app.db import SessionLocal
 from app.models.competitor import Competitor, Store
+from app.services.crawl_guard import is_crawling
 
 log = logging.getLogger(__name__)
 _cfg = get_config()
@@ -142,6 +143,12 @@ def run_price_monitor() -> dict[str, Any]:
             for idx, store in enumerate(stores):
                 entry = _store_state(store)
                 entry["url"] = store.url or entry.get("url") or ""
+                if is_crawling(store.id):
+                    # 该店正在全店采集：本轮跳过，避免并发 upsert 同一批商品触发唯一约束/锁冲突
+                    stats["skipped"] += 1
+                    entry["last_reason"] = "crawling"
+                    log.info("价格监测跳过正在采集的店铺 %s", store.url)
+                    continue
                 cooldown = float(entry.get("cooldown_until") or 0.0)
                 if cooldown > time.time():
                     # 该店仍在自身冷却窗口内：跳过 JSON 拉取，但到期可走 HTML 兜底
@@ -197,7 +204,7 @@ def run_price_monitor() -> dict[str, Any]:
                     entry["last_ok"] = False
                     entry["last_error"] = str(exc)[:200]
                     log.exception("价格监测失败 %s", store.url)
-            session.commit()
+            _commit_session_with_retry(session)
         _STATE["last_ok"] = True
         _STATE["last_error"] = ""
     except Exception as exc:

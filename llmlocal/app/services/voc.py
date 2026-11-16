@@ -130,16 +130,56 @@ def _source_counts(reviews: list[Review]) -> dict:
     return dict(c.most_common())
 
 
-def demand_candidates_payload(session: Session, competitor_id: int | None = None, status: str | None = None) -> dict:
-    q = select(DemandCandidate).order_by(DemandCandidate.demand_score.desc(), DemandCandidate.id.asc())
+def demand_candidates_payload(
+    session: Session,
+    competitor_id: int | None = None,
+    status: str | None = None,
+    category: str | None = None,
+    min_score: float | None = None,
+    max_score: float | None = None,
+    q: str | None = None,
+    sort: str = "score",
+    order: str = "desc",
+) -> dict:
+    """需求候选列表：状态/类别/评分区间/关键词筛选 + 排序；同时返回分面计数供 chips 使用。"""
+    from collections import Counter
+
+    base = select(DemandCandidate)
     if competitor_id is not None:
-        q = q.where(DemandCandidate.competitor_id == competitor_id)
+        base = base.where(DemandCandidate.competitor_id == competitor_id)
+    scoped = list(session.scalars(base).all())
+
+    status_counts = dict(Counter(r.status for r in scoped))
+    category_counts = dict(Counter(r.category for r in scoped if r.category))
+
+    rows = scoped
     if status:
-        q = q.where(DemandCandidate.status == status)
-    rows = session.scalars(q).all()
+        rows = [r for r in rows if r.status == status]
+    if category:
+        rows = [r for r in rows if r.category == category]
+    if min_score is not None:
+        rows = [r for r in rows if (r.demand_score or 0) >= min_score]
+    if max_score is not None:
+        rows = [r for r in rows if (r.demand_score or 0) <= max_score]
+    if q and q.strip():
+        needle = q.strip().lower()
+        rows = [
+            r for r in rows
+            if needle in (r.title or "").lower() or needle in (r.description or "").lower()
+        ]
+
+    sort_key = {
+        "score": lambda r: r.demand_score or 0,
+        "reviews": lambda r: r.source_count or 0,
+        "products": lambda r: r.affected_product_count or 0,
+        "id": lambda r: r.id,
+    }.get(sort, lambda r: r.demand_score or 0)
+    rows = sorted(rows, key=sort_key, reverse=(order != "asc"))
     return {
         "count": len(rows),
         "items": [r.as_dict() for r in rows],
+        "status_counts": status_counts,
+        "category_counts": category_counts,
         "score_formula": "demand_score = frequency×w1 + growth×w2 + severity×w3 + coverage×w4（§4.6，确定性；LLM 仅解释）",
     }
 

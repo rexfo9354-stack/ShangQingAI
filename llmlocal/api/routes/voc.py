@@ -64,10 +64,26 @@ def generate_demand_candidates(competitor_id: int | None = None, db: Session = D
 def list_demand_candidates(
     competitor_id: int | None = None,
     status: str | None = None,
+    category: str | None = None,
+    min_score: float | None = None,
+    max_score: float | None = None,
+    q: str | None = None,
+    sort: str = "score",
+    order: str = "desc",
     db: Session = Depends(get_db),
 ):
-    """需求候选列表（默认按 demand_score 降序）。"""
-    return voc_svc.demand_candidates_payload(db, competitor_id=competitor_id, status=status)
+    """需求候选列表（默认按 demand_score 降序；支持细粒度筛选与分面计数）。"""
+    return voc_svc.demand_candidates_payload(
+        db,
+        competitor_id=competitor_id,
+        status=status,
+        category=category,
+        min_score=min_score,
+        max_score=max_score,
+        q=q,
+        sort=sort,
+        order=order,
+    )
 
 
 @router.get("/demand-candidates/{candidate_id}")

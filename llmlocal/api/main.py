@@ -25,7 +25,8 @@ from sqlalchemy.orm import Session
 from app.config import CONFIG, get_config
 from app.db import get_db, init_db
 from app.services import admin_db as admin_db_svc
-from api.routes import (admin, ads, agents, chat, competitors, connectors, dashboard as dash_routes, events as event_routes, extension, industry, ollama, opportunities, products, reviews, search, tasks, voc, workflows)
+from api.routes import (admin, ads, agents, a2a, chat, competitors, connectors, dashboard as dash_routes, events as event_routes, extension, industry, ollama, opportunities, products, reviews, search, tasks, voc, workflows)
+from api.routes import v1_industry, v1_market, v1_mapping, v1_stats
 
 _STATIC = Path(__file__).resolve().parent.parent / "static"
 
@@ -47,7 +48,7 @@ def setup_logging() -> None:
 
 setup_logging()
 
-app = FastAPI(title="竞品雷达 AI 平台", version="0.1.1", docs_url="/api/docs", openapi_url="/api/openapi.json")
+app = FastAPI(title="商擎 AI 平台", version="0.1.1", docs_url="/api/docs", openapi_url="/api/openapi.json")
 
 _cfg0 = get_config()
 app.add_middleware(
@@ -129,6 +130,7 @@ app.include_router(products.router, prefix="/api", tags=["products"])
 app.include_router(reviews.router, prefix="/api", tags=["reviews"])
 app.include_router(ads.router, prefix="/api", tags=["ads"])
 app.include_router(agents.router, prefix="/api", tags=["agents"])
+app.include_router(a2a.router, prefix="/api/a2a", tags=["a2a"])
 app.include_router(chat.router, prefix="/api", tags=["chat"])
 app.include_router(tasks.router, prefix="/api", tags=["tasks"])
 app.include_router(search.router, prefix="/api", tags=["search"])
@@ -139,6 +141,11 @@ app.include_router(workflows.router, prefix="/api", tags=["workflows"])
 app.include_router(industry.router, prefix="/api", tags=["industry"])
 app.include_router(extension.router, prefix="/api", tags=["extension"])
 app.include_router(ollama.router, prefix="/api", tags=["ollama"])
+# Phase 1 · 行业品类标准库 RESTful v1
+app.include_router(v1_industry.router, prefix="/api/v1", tags=["industry-standard"])
+app.include_router(v1_market.router, prefix="/api/v1", tags=["market"])
+app.include_router(v1_mapping.router, prefix="/api/v1", tags=["category-mapping"])
+app.include_router(v1_stats.router, prefix="/api/v1", tags=["stats"])
 
 
 class AdminPurgeIn(BaseModel):
@@ -186,6 +193,11 @@ def _shutdown() -> None:
     stop_price_monitor_scheduler()
     stop_backup_scheduler()
     stop_inprocess_jobs()
+
+
+@app.get("/.well-known/agent-card.json")
+def well_known_agent_card():
+    return a2a.agent_card()
 
 
 @app.get("/api/health")

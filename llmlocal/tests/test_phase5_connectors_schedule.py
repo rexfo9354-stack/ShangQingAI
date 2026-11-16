@@ -220,12 +220,15 @@ def test_crawler_ua_env_override(monkeypatch):
     assert AppConfig.load().crawler_user_agent == "MyBot/2.0"
 
 
-def test_crawler_client_uses_configured_ua(cfg, monkeypatch):
+def test_crawler_client_uses_browser_fingerprint_pool(cfg, monkeypatch):
     from app.crawler import client
 
     monkeypatch.setattr(client, "_cfg", cfg)
     with client.make_client() as c:
-        assert c.headers["User-Agent"] == cfg.crawler_user_agent
+        ua = c.headers["User-Agent"]
+        # 浏览器指纹池的 UA（Chrome/Edge/Safari/Firefox），不应是 httpx 默认 python-httpx
+        assert not ua.startswith("python-httpx/"), f"UA must not be httpx default, got {ua}"
+        assert ua in {s["User-Agent"] for s in client._UA_SET}, f"UA should come from fingerprint pool, got {ua}"
 
 
 # ---------------------------------------------------------------------------

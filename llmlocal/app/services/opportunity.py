@@ -416,16 +416,52 @@ def discover_opportunities(
 
 
 # ---------------------------------------------------------------- 列表 / 详情 / 报告
-def opportunities_payload(session: Session, *, status: str | None = None, category: str | None = None) -> dict[str, Any]:
-    q = select(Opportunity).order_by(Opportunity.total_score.desc(), Opportunity.id.asc())
+def opportunities_payload(
+    session: Session,
+    *,
+    status: str | None = None,
+    category: str | None = None,
+    min_score: float | None = None,
+    min_confidence: float | None = None,
+    q: str | None = None,
+    sort: str = "score",
+    order: str = "desc",
+) -> dict[str, Any]:
+    """机会列表：状态/类目/分数与置信度阈值/关键词筛选 + 排序；附分面计数。"""
+    from collections import Counter
+
+    scoped = list(session.scalars(select(Opportunity)).all())
+    status_counts = dict(Counter(r.status for r in scoped))
+    category_counts = dict(Counter(r.category for r in scoped if r.category))
+
+    rows = scoped
     if status:
-        q = q.where(Opportunity.status == status)
+        rows = [r for r in rows if r.status == status]
     if category:
-        q = q.where(Opportunity.category == category)
-    rows = session.scalars(q).all()
+        rows = [r for r in rows if r.category == category]
+    if min_score is not None:
+        rows = [r for r in rows if (r.total_score or 0) >= min_score]
+    if min_confidence is not None:
+        rows = [r for r in rows if (r.confidence or 0) >= min_confidence]
+    if q and q.strip():
+        needle = q.strip().lower()
+        rows = [
+            r for r in rows
+            if needle in (r.title or "").lower() or needle in (r.description or "").lower()
+        ]
+
+    sort_key = {
+        "score": lambda r: r.total_score or 0,
+        "confidence": lambda r: r.confidence or 0,
+        "evidence": lambda r: r.evidence_count or 0,
+        "id": lambda r: r.id,
+    }.get(sort, lambda r: r.total_score or 0)
+    rows = sorted(rows, key=sort_key, reverse=(order != "asc"))
     return {
         "count": len(rows),
         "items": [r.as_dict() for r in rows],
+        "status_counts": status_counts,
+        "category_counts": category_counts,
         "score_formula": (
             "total = demand×0.25 + pain×0.20 + competition×0.15 + price_space×0.15 "
             "+ trend×0.10 + profitability×0.15（§5.5，确定性；缺失分项按可用权重归一）"

@@ -33,10 +33,16 @@ def industry_list(
     category: str = "",
     limit: int = 50,
     offset: int = 0,
+    sort: str = "popularity",
+    order: str = "desc",
+    linked: str = "",
     db: Session = Depends(get_db),
 ):
     try:
-        return industry_svc.page(db, industry, q=q, category=category, limit=limit, offset=offset)
+        return industry_svc.page(
+            db, industry, q=q, category=category, limit=limit, offset=offset,
+            sort=sort, order=order, linked=linked,
+        )
     except ValueError as exc:
         raise HTTPException(404, str(exc)) from exc
 

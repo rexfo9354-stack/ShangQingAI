@@ -103,6 +103,61 @@ class OllamaClient:
         except httpx.HTTPError as exc:
             raise LLMUnavailable(str(exc)) from exc
 
+    def chat_tools(self, messages: list[dict], tools: list[dict], model: str | None = None,
+                   temperature: float = 0.1) -> dict[str, Any]:
+        """带 tools 的一轮对话。返回 content 与已解析的 tool_calls。"""
+        payload: dict[str, Any] = {
+            "model": model or self.main_model,
+            "messages": messages,
+            "tools": tools,
+            "stream": False,
+            "options": {"temperature": temperature, "keep_alive": self.cfg.ollama_keep_alive},
+        }
+        try:
+            with httpx_client_for(self.base_url, min(float(self.timeout), 20)) as client:
+                resp = client.post(f"{self.base_url}/api/chat", json=payload)
+                resp.raise_for_status()
+                message = resp.json().get("message") or {}
+        except httpx.HTTPError as exc:
+            raise LLMUnavailable(str(exc)) from exc
+        calls = []
+        for tc in message.get("tool_calls") or []:
+            fn = tc.get("function") or tc
+            name = fn.get("name")
+            args = fn.get("arguments") or {}
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except json.JSONDecodeError:
+                    args = {}
+            if name:
+                calls.append({"name": name, "arguments": args if isinstance(args, dict) else {}})
+        return {"content": message.get("content") or "", "tool_calls": calls}
+
+    def iter_chat(self, messages: list[dict], model: str | None = None, temperature: float = 0.2):
+        """逐段产出模型文本（Ollama NDJSON）。"""
+        payload: dict[str, Any] = {
+            "model": model or self.main_model,
+            "messages": messages,
+            "stream": True,
+            "options": {"temperature": temperature, "keep_alive": self.cfg.ollama_keep_alive},
+        }
+        try:
+            with httpx_client_for(self.base_url, self.timeout) as client:
+                with client.stream("POST", f"{self.base_url}/api/chat", json=payload) as resp:
+                    resp.raise_for_status()
+                    for line in resp.iter_lines():
+                        if not line:
+                            continue
+                        data = json.loads(line)
+                        piece = (data.get("message") or {}).get("content") or ""
+                        if piece:
+                            yield piece
+                        if data.get("done"):
+                            break
+        except httpx.HTTPError as exc:
+            raise LLMUnavailable(str(exc)) from exc
+
     def chat_json(self, system: str, user: str, model: str | None = None,
                   temperature: float = 0.1) -> dict[str, Any]:
         """JSON 模式调用，返回 dict。失败抛 LLMUnavailable。"""

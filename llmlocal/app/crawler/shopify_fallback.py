@@ -16,8 +16,10 @@ import re
 import time
 from datetime import datetime, timezone
 from typing import Any, Iterator
+from urllib.parse import urlparse
 
 from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.config import get_config
@@ -217,6 +219,211 @@ def fetch_fallback_offer(base: str, handle: str, title: str = "", client=None) -
     return fetch_offer_via_suggest(base, handle, title, client=client) or fetch_offer_via_html(
         base, handle, client=client
     )
+
+
+def _suggest_title(payload: dict, handle: str) -> str:
+    """从 suggest 结果取匹配商品的标题（去掉 `<parent>` 标记）。"""
+    try:
+        products = payload["resources"]["results"]["products"] or []
+    except (KeyError, TypeError):
+        return ""
+    target = (handle or "").strip().lower()
+    for p in products:
+        if str(p.get("handle") or "").lower() == target:
+            return str(p.get("title") or "").replace("<parent>", "").strip()
+    for p in products:
+        parent = str(p.get("handle") or "").lower()
+        if parent and target.startswith(f"{parent}-"):
+            return str(p.get("title") or "").replace("<parent>", "").strip()
+    return ""
+
+
+_HANDLE_RE = re.compile(r"/products/([A-Za-z0-9][A-Za-z0-9_\-]*)")
+
+
+def _handles_from_xml(text: str) -> list[str]:
+    return _HANDLE_RE.findall(text or "")
+
+
+def _host_variants(root: str) -> list[str]:
+    """www 与 apex 互相兜底：部分店铺只在其一上响应 sitemap。"""
+    out = [root]
+    try:
+        parsed = urlparse(root)
+        host = parsed.hostname or ""
+        if host.startswith("www."):
+            alt = f"{parsed.scheme}://{host[4:]}"
+        elif host:
+            alt = f"{parsed.scheme}://www.{host}"
+        else:
+            return out
+        if alt and alt not in out:
+            out.append(alt)
+    except Exception:
+        pass
+    return out
+
+
+def fetch_sitemap_handles(base: str, client=None, max_pages: int = 3) -> list[str]:
+    """枚举 Shopify 商品 handle：sitemap 索引 → 商品 sitemap → collections/all HTML。
+
+    直接访问 `/sitemap_products_1.xml` 会返回 400，必须先读 `/sitemap.xml` 索引里带
+    `from/to` 参数的真实地址；索引也不可用时退回 `/collections/all` 页面链接。
+    """
+    root = (base or "").strip().rstrip("/")
+    if not root:
+        return []
+    owns = client is None
+    client = client or make_client()
+    try:
+        for candidate in _host_variants(root):
+            out = _handles_for_root(candidate, client, max_pages)
+            if out:
+                return out
+        return []
+    finally:
+        if owns:
+            client.close()
+
+
+def _handles_for_root(root: str, client, max_pages: int) -> list[str]:
+    out: list[str] = []
+    try:
+        index = client.get(f"{root}/sitemap.xml")
+    except Exception as exc:
+        log.debug("sitemap 索引失败 %s: %s", root, exc)
+        index = None
+    if index is not None and index.status_code == 200:
+        locs = [
+            html_lib.unescape(u).strip()
+            for u in re.findall(r"<loc>\s*([^<\s]+)\s*</loc>", index.text or "")
+        ]
+        product_maps = [u for u in locs if "sitemap_products" in u][: max(1, max_pages)]
+        for url in product_maps:
+            try:
+                resp = client.get(url)
+            except Exception:
+                continue
+            if resp.status_code != 200:
+                continue
+            for handle in _handles_from_xml(resp.text):
+                if handle not in out:
+                    out.append(handle)
+    if not out:
+        try:
+            page = client.get(f"{root}/collections/all")
+        except Exception:
+            page = None
+        if page is not None and page.status_code == 200:
+            for handle in _handles_from_xml(page.text):
+                if handle not in out:
+                    out.append(handle)
+    return out
+
+
+def seed_catalog_via_fallback(session: Session, store: Store, limit: int = 20) -> dict[str, Any]:
+    """空店铺兜底建档：sitemap 枚举 handle → suggest 取价与标题 → 建 Product。
+
+    products.json 被 429 且店内尚无商品时使用；external_id 记为 `handle:<handle>`，
+    后续恢复 JSON 采集时由 upsert_product 按 handle 复用这条记录并纠正 external_id。
+    """
+    counts: dict[str, Any] = {
+        "handles": 0,
+        "checked": 0,
+        "created": 0,
+        "failed": 0,
+        "source": "sitemap",
+    }
+    if limit <= 0:
+        counts["reason"] = "limit_disabled"
+        return counts
+    root = (store.url or "").strip().rstrip("/")
+    client = make_client()
+    try:
+        handles = fetch_sitemap_handles(root, client=client)
+        counts["handles"] = len(handles)
+        if not handles:
+            counts["reason"] = "no_sitemap"
+            return counts
+        known = set(
+            session.scalars(
+                select(Product.handle).where(Product.store_id == store.id)
+            ).all()
+        )
+        # 结束只读事务：否则网络抓取期间别处提交后，后续 INSERT 会因快照过期立刻 locked
+        session.rollback()
+        todo = [h for h in handles if h not in known][:limit]
+        if not todo:
+            counts["reason"] = "no_new"
+            return counts
+
+        now = datetime.now(timezone.utc)
+        for handle in todo:
+            counts["checked"] += 1
+            payload = None
+            try:
+                resp = client.get(
+                    f"{root}/search/suggest.json",
+                    params={"q": handle, "resources[type]": "product", "resources[limit]": 10},
+                )
+                if resp.status_code == 200:
+                    payload = resp.json()
+            except Exception as exc:
+                log.debug("兜底建档 suggest 失败 %s/%s: %s", root, handle, exc)
+            offer = _from_suggest_payload(payload, handle, "") if payload else None
+            if offer is None:
+                offer = fetch_offer_via_html(root, handle, client=client)
+            if offer is None:
+                counts["failed"] += 1
+                continue
+            title = _suggest_title(payload, handle) if payload else ""
+            price = float(offer["price"])
+            compare = offer.get("compare_at_price")
+            currency = offer.get("currency") or store.currency or "USD"
+            # SQLite 并发写会短暂锁库：每件商品独立提交并重试，避免整轮采集失败
+            for attempt in range(3):
+                try:
+                    prod = Product(
+                        store_id=store.id,
+                        external_id=f"handle:{handle}",
+                        handle=handle,
+                        title=title or handle.replace("-", " ").title(),
+                        url=f"{root}/products/{handle}",
+                        platform="shopify",
+                        price=price,
+                        compare_at_price=compare,
+                        currency=currency,
+                        status="active",
+                        first_seen=now,
+                        last_seen=now,
+                    )
+                    session.add(prod)
+                    session.flush()
+                    _maybe_write_snapshot(
+                        session,
+                        prod,
+                        {
+                            "price": price,
+                            "compare_at_price": compare,
+                            "variants": [{"available": bool(offer.get("available"))}],
+                        },
+                        now,
+                    )
+                    session.commit()
+                    counts["created"] += 1
+                    break
+                except OperationalError:
+                    session.rollback()
+                    if attempt == 2:
+                        log.warning("兜底建档写库失败（%s/%s），跳过", root, handle)
+                        counts["failed"] += 1
+                    else:
+                        time.sleep(1.5 * (attempt + 1))
+        session.flush()
+    finally:
+        client.close()
+    return counts
+
 
 
 def sync_store_prices_via_fallback(session: Session, store: Store, limit: int = 20) -> dict[str, Any]:

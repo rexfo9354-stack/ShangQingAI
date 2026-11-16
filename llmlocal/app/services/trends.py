@@ -22,14 +22,39 @@ def _since(days: int) -> datetime:
     return datetime.now(timezone.utc) - timedelta(days=max(1, min(int(days), 365)))
 
 
+def _window(days: int, start: str | None, end: str | None) -> tuple[datetime, datetime | None]:
+    """时间窗口：自定义区间优先，否则回退近 N 天（保持原有默认行为）。"""
+    since = _since(days)
+    until = None
+    if start:
+        try:
+            parsed = datetime.fromisoformat(start)
+            since = parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+        except ValueError:
+            pass
+    if end:
+        try:
+            parsed = datetime.fromisoformat(end)
+            until = parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+            if len(end.strip()) <= 10:
+                until = until + timedelta(days=1) - timedelta(microseconds=1)
+        except ValueError:
+            pass
+    return since, until
+
+
 def review_trends(
     db: Session,
     competitor_id: int | None = None,
     product_id: int | None = None,
     days: int = 90,
+    start: str | None = None,
+    end: str | None = None,
 ) -> dict:
-    since = _since(days)
+    since, until = _window(days, start, end)
     stmt = select(ReviewSnapshot).where(ReviewSnapshot.crawl_time >= since)
+    if until is not None:
+        stmt = stmt.where(ReviewSnapshot.crawl_time <= until)
     if product_id:
         stmt = stmt.where(ReviewSnapshot.product_id == product_id)
     elif competitor_id:
@@ -67,9 +92,17 @@ def review_trends(
     }
 
 
-def ad_trends(db: Session, competitor_id: int | None = None, days: int = 90) -> dict:
-    since = _since(days)
+def ad_trends(
+    db: Session,
+    competitor_id: int | None = None,
+    days: int = 90,
+    start: str | None = None,
+    end: str | None = None,
+) -> dict:
+    since, until = _window(days, start, end)
     stmt = select(AdSnapshot, Ad).join(Ad, AdSnapshot.ad_id == Ad.id).where(AdSnapshot.crawl_time >= since)
+    if until is not None:
+        stmt = stmt.where(AdSnapshot.crawl_time <= until)
     if competitor_id:
         stmt = stmt.where(Ad.competitor_id == competitor_id)
     rows = db.execute(stmt.order_by(AdSnapshot.crawl_time)).all()

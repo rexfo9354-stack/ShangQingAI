@@ -39,10 +39,27 @@ def fetch_home_title(url: str) -> str:
             resp = client.get(url)
             text = resp.text
             import re
+            from html import unescape
             m = re.search(r"<title[^>]*>(.*?)</title>", text, re.DOTALL | re.IGNORECASE)
-            return re.sub(r"\s+", " ", m.group(1)).strip()[:200] if m else ""
+            return unescape(re.sub(r"\s+", " ", m.group(1)).strip())[:200] if m else ""
     except Exception:
         return ""
+
+
+# 常见站点前缀/地区子域：归并到根域，避免同品牌重复建竞品
+_ROOT_PREFIXES = {
+    "www", "m", "shop", "store", "buy",
+    "us", "uk", "eu", "de", "fr", "es", "it", "nl", "se", "pl", "jp", "au", "ca", "mx",
+    "intl", "global",
+}
+
+
+def _root_domain(domain: str) -> str:
+    """剥离前缀与地区子域：uk.xtool.com / store.commarker.com → 根域。"""
+    parts = (domain or "").lower().strip(".").split(".")
+    while len(parts) > 2 and parts[0] in _ROOT_PREFIXES:
+        parts = parts[1:]
+    return ".".join(parts)
 
 
 def assess_domain(session: Session, domain: str, industry: str = "") -> Competitor:
@@ -99,16 +116,37 @@ def search_domains(query: str, num: int = 10) -> list[str]:
 
 
 def discover(session: Session, market_query: str, seeds: list[str] | None = None) -> dict:
-    """竞品发现入口：seeds 优先，其次搜索引擎，最后探测记录。"""
+    """竞品发现入口：seeds 优先，其次搜索引擎，最后探测记录。
+
+    子域归并：同一根域只保留一个竞品；若根域已有记录，地区子域合并到已有竞品。
+    """
     domains = list(dict.fromkeys([_normalize_domain(s) for s in (seeds or [])]))
     if not domains:
         domains = search_domains(market_query)
+    # 根域优先：同批同时出现 xtool.com 与 uk.xtool.com 时，以主域为归属
+    domains.sort(key=lambda d: d != _root_domain(d))
 
-    results = {"found": [], "failed": []}
+    results = {"found": [], "failed": [], "merged": []}
+    existing: dict[str, Competitor] = {}
+    for comp in session.scalars(select(Competitor)).all():
+        existing.setdefault(_root_domain(comp.domain), comp)
+    found_ids: set[int] = set()
+
     for d in domains:
+        root = _root_domain(d)
+        owner = existing.get(root)
+        if owner is not None and owner.domain != d:
+            results["merged"].append({"domain": d, "merged_into": owner.domain})
+            if owner.id not in found_ids:
+                found_ids.add(owner.id)
+                results["found"].append(owner.as_dict())
+            continue
         try:
             comp = assess_domain(session, d, industry=market_query)
-            results["found"].append(comp.as_dict())
+            existing[root] = comp
+            if comp.id not in found_ids:
+                found_ids.add(comp.id)
+                results["found"].append(comp.as_dict())
         except Exception as exc:
             log.exception("探测失败 %s", d)
             results["failed"].append({"domain": d, "error": str(exc)})

@@ -81,3 +81,10 @@ class Category(Base):
     parent_id: Mapped[int | None] = mapped_column(ForeignKey("categories.id"), nullable=True)
     url: Mapped[str] = mapped_column(String(500), default="")
     product_count: Mapped[int] = mapped_column(Integer, default=0)
+    # Phase 3 新增字段
+    normalized_name: Mapped[str] = mapped_column(String(200), default="", index=True)
+    source_type: Mapped[str] = mapped_column(String(30), default="crawl")  # crawl / manual / import
+    source_record_id: Mapped[str] = mapped_column(String(80), default="")
+    first_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    status: Mapped[str] = mapped_column(String(20), default="active")  # active / disabled / merged

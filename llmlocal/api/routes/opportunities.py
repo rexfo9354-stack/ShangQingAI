@@ -58,9 +58,25 @@ class ExperimentFinishIn(BaseModel):
 
 @router.get("/opportunities")
 def list_opportunities(
-    status: str | None = None, category: str | None = None, db: Session = Depends(get_db)
+    status: str | None = None,
+    category: str | None = None,
+    min_score: float | None = None,
+    min_confidence: float | None = None,
+    q: str | None = None,
+    sort: str = "score",
+    order: str = "desc",
+    db: Session = Depends(get_db),
 ):
-    return opp_svc.opportunities_payload(db, status=status, category=category)
+    return opp_svc.opportunities_payload(
+        db,
+        status=status,
+        category=category,
+        min_score=min_score,
+        min_confidence=min_confidence,
+        q=q,
+        sort=sort,
+        order=order,
+    )
 
 
 @router.post("/opportunities/generate")

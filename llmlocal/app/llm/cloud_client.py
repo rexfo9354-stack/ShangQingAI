@@ -7,6 +7,7 @@ LLM_PROVIDER=openai + OPENAI_BASE_URL / OPENAI_API_KEY / OPENAI_MODEL。
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import httpx
@@ -54,6 +55,73 @@ class OpenAICompatClient:
                 resp.raise_for_status()
                 return resp.json()["choices"][0]["message"].get("content") or ""
         except (httpx.HTTPError, KeyError, IndexError) as exc:
+            raise LLMUnavailable(str(exc)) from exc
+
+    def chat_tools(self, messages: list[dict], tools: list[dict], model: str | None = None,
+                   temperature: float = 0.1) -> dict[str, Any]:
+        if not self.api_key:
+            raise LLMUnavailable("云端模式未配置 OPENAI_API_KEY")
+        payload: dict[str, Any] = {
+            "model": model or self.main_model,
+            "messages": messages,
+            "tools": tools,
+            "temperature": temperature,
+        }
+        try:
+            with httpx.Client(timeout=min(float(self.timeout), 20)) as client:
+                resp = client.post(
+                    f"{self.base_url}/chat/completions",
+                    json=payload,
+                    headers={"Authorization": f"Bearer {self.api_key}"},
+                )
+                resp.raise_for_status()
+                message = resp.json()["choices"][0]["message"]
+        except (httpx.HTTPError, KeyError, IndexError) as exc:
+            raise LLMUnavailable(str(exc)) from exc
+        calls = []
+        for tc in message.get("tool_calls") or []:
+            fn = tc.get("function") or {}
+            args = fn.get("arguments") or {}
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except json.JSONDecodeError:
+                    args = {}
+            if fn.get("name"):
+                calls.append({"name": fn["name"], "arguments": args if isinstance(args, dict) else {}})
+        return {"content": message.get("content") or "", "tool_calls": calls}
+
+    def iter_chat(self, messages: list[dict], model: str | None = None, temperature: float = 0.2):
+        if not self.api_key:
+            raise LLMUnavailable("云端模式未配置 OPENAI_API_KEY")
+        payload: dict[str, Any] = {
+            "model": model or self.main_model,
+            "messages": messages,
+            "temperature": temperature,
+            "stream": True,
+        }
+        try:
+            with httpx.Client(timeout=self.timeout) as client:
+                with client.stream(
+                    "POST",
+                    f"{self.base_url}/chat/completions",
+                    json=payload,
+                    headers={"Authorization": f"Bearer {self.api_key}"},
+                ) as resp:
+                    resp.raise_for_status()
+                    for line in resp.iter_lines():
+                        if not line or not line.startswith("data:"):
+                            continue
+                        data = line[5:].strip()
+                        if data == "[DONE]":
+                            break
+                        try:
+                            piece = json.loads(data)["choices"][0]["delta"].get("content") or ""
+                        except (json.JSONDecodeError, KeyError, IndexError):
+                            continue
+                        if piece:
+                            yield piece
+        except httpx.HTTPError as exc:
             raise LLMUnavailable(str(exc)) from exc
 
     def chat_json(self, system: str, user: str, model: str | None = None,

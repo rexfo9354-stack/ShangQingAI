@@ -1,5 +1,5 @@
 /* 竞品雷达 AI 平台 · Vue3 + Element Plus 前端 */
-const { createApp, ref, reactive, computed, onMounted, watch, nextTick } = Vue;
+const { createApp, ref, reactive, computed, onMounted, watch, nextTick, inject, provide } = Vue;
 
 const api = {
   get: (u) => fetch(u).then((r) => (r.ok ? r.json() : Promise.reject(r.status))),
@@ -7,19 +7,573 @@ const api = {
 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+/* ---------- 统一筛选底座：URL 深链同步 + 时间区间 + 客户端分页 ---------- */
+const _QP = new URLSearchParams(location.search);
+const qGet = (k, d = "") => _QP.get(k) ?? d;
+const qNum = (k, d = null) => {
+  const v = _QP.get(k);
+  return v == null || v === "" ? d : Number(v);
+};
+const qList = (k) => (qGet(k) || "").split(",").filter(Boolean);
+/* 写回 URL（replaceState 不触发刷新），便于分享与刷新保留筛选 */
+const qSet = (patch) => {
+  const u = new URL(location.href);
+  Object.entries(patch).forEach(([k, v]) => {
+    if (v === "" || v === null || v === undefined) u.searchParams.delete(k);
+    else u.searchParams.set(k, v);
+  });
+  history.replaceState(null, "", u);
+};
+/** 全局分析范围（行业 code + 市场 code），URL：scope_industry / scope_market */
+const SCOPE_INDUSTRY = "scope_industry";
+const SCOPE_MARKET = "scope_market";
+const scopeQueryString = (scope) => {
+  const p = new URLSearchParams();
+  if (scope?.industry) p.set("industry", scope.industry);
+  if (scope?.market) p.set("market", scope.market);
+  const s = p.toString();
+  return s ? `?${s}` : "";
+};
+const inScopeCompetitorSet = async (scope) => {
+  const p = new URLSearchParams();
+  if (scope?.industry) p.set("industry", scope.industry);
+  if (scope?.market) p.set("market", scope.market);
+  try {
+    const rows = await api.get("/api/p02/competitors" + (p.toString() ? `?${p.toString()}` : ""));
+    return new Set((rows || []).map((c) => c.id));
+  } catch {
+    return null;
+  }
+};
+const rangeStart = (days) => {
+  const d = new Date();
+  d.setDate(d.getDate() - Math.max(1, Number(days) || 1));
+  return d.toISOString().slice(0, 10);
+};
+const pageSlice = (rows, page, size) => (rows || []).slice((page - 1) * size, page * size);
+const SENT_CN = { positive: "正面", negative: "负面", neutral: "中性", unknown: "未标注" };
+
+/* 时间快捷档 + 自定义区间：统一 {days, start, end} 形状，days=0 表示全部/自定义 */
+const RangePicker = {
+  props: { modelValue: { type: Object, default: () => ({ days: 0, start: "", end: "" }) } },
+  emits: ["update:modelValue"],
+  setup(props, { emit }) {
+    const quick = computed({
+      get: () => {
+        const v = props.modelValue || {};
+        if (v.custom || (v.start && v.end)) return "custom";
+        return v.days ? String(v.days) : "all";
+      },
+      set: (val) => {
+        if (val === "custom") emit("update:modelValue", { days: 0, start: "", end: "", custom: true });
+        else if (val === "all") emit("update:modelValue", { days: 0, start: "", end: "", custom: false });
+        else emit("update:modelValue", { days: Number(val), start: rangeStart(Number(val)), end: "", custom: false });
+      },
+    });
+    const custom = computed({
+      get: () => (props.modelValue?.start && props.modelValue?.end ? [props.modelValue.start, props.modelValue.end] : []),
+      set: (val) => emit("update:modelValue", { days: 0, start: (val && val[0]) || "", end: (val && val[1]) || "", custom: true }),
+    });
+    return { quick, custom };
+  },
+  template: `
+    <el-select v-model="quick" style="width:112px">
+      <el-option label="全部时间" value="all"/>
+      <el-option label="近 7 天" value="7"/>
+      <el-option label="近 30 天" value="30"/>
+      <el-option label="近 90 天" value="90"/>
+      <el-option label="近 365 天" value="365"/>
+      <el-option label="自定义" value="custom"/>
+    </el-select>
+    <el-date-picker v-if="quick==='custom'" v-model="custom" type="daterange" value-format="YYYY-MM-DD"
+      start-placeholder="开始" end-placeholder="结束" style="width:250px;margin-left:8px"/>`,
+};
+
+/* 已选筛选 chips：一眼看到当前生效条件，可单条移除或全部清空 */
+const FilterChips = {
+  props: { items: { type: Array, default: () => [] }, total: { type: Number, default: null } },
+  emits: ["remove", "clear"],
+  template: `
+    <div class="filter-chips" v-if="items.length">
+      <span class="muted">已筛选</span>
+      <el-tag v-for="it in items" :key="it.key" closable size="small" type="info" @close="$emit('remove', it.key)">{{ it.label }}</el-tag>
+      <a class="chip-clear" @click="$emit('clear')">清空全部</a>
+      <span v-if="total !== null" class="muted">· 命中 {{ total }} 条</span>
+    </div>`,
+};
+
+const Pager = {
+  props: { total: { type: Number, default: 0 }, page: { type: Number, default: 1 }, size: { type: Number, default: 20 }, sizes: { type: Array, default: () => [10, 20, 50] } },
+  emits: ["update:page", "update:size"],
+  setup(props, { emit }) {
+    const onSize = (s) => emit("update:size", s);
+    return { onSize };
+  },
+  template: `
+    <div class="pager-bar" v-if="total > size">
+      <el-pagination background layout="total, sizes, prev, pager, next" :total="total"
+        :current-page="page" :page-size="size" :page-sizes="sizes"
+        @update:current-page="v => $emit('update:page', v)" @update:page-size="onSize"/>
+    </div>`,
+};
+
+/* ---------- 轻量 SVG 图表：柱状图 / 双轴线图（不引入第三方图表库） ---------- */
+/* 横向/纵向柱状图。items: [{label, count, share, title?}]，share 为 0-100 百分比（可选） */
+const BarChart = {
+  props: {
+    items: { type: Array, default: () => [] },
+    height: { type: Number, default: 220 },
+    color: { type: String, default: "var(--neon)" },
+    color2: { type: String, default: "var(--cyan)" },
+    maxRows: { type: Number, default: 12 },
+  },
+  setup(props) {
+    const chart = computed(() => {
+      const rows = (props.items || []).filter((r) => r && (r.count || 0) > 0).slice(0, props.maxRows);
+      if (!rows.length) return null;
+      const W = 720, padX = 44, padT = 12, padB = 34;
+      const H = Math.max(props.height, rows.length ? padT + padB + 60 : props.height);
+      const max = Math.max(...rows.map((r) => r.count), 1);
+      const iw = W - padX * 2, ih = H - padT - padB;
+      const bw = Math.max(10, Math.min(64, (iw / rows.length) * 0.6));
+      const step = iw / rows.length;
+      const grid = [0, 0.25, 0.5, 0.75, 1].map((f) => ({ y: padT + ih * (1 - f), v: Math.round(max * f) }));
+      const bars = rows.map((r, i) => {
+        const h = (r.count / max) * ih;
+        const x = padX + step * i + (step - bw) / 2;
+        return { ...r, x, y: padT + ih - h, w: bw, h, cx: padX + step * i + step / 2 };
+      });
+      return { W, H, padX, padT, padB, grid, bars, total: rows.reduce((s, r) => s + r.count, 0) };
+    });
+    return { chart };
+  },
+  template: `
+    <div class="bar-chart" v-if="chart">
+      <svg :viewBox="'0 0 ' + chart.W + ' ' + chart.H" preserveAspectRatio="xMidYMid meet">
+        <line v-for="(g, gi) in chart.grid" :key="'g' + gi" :x1="chart.padX" :x2="chart.W - chart.padX" :y1="g.y" :y2="g.y" class="grid"/>
+        <text v-for="(g, gi) in chart.grid" :key="'gt' + gi" :x="chart.padX - 8" :y="g.y + 4" text-anchor="end" class="axis">{{ g.v }}</text>
+        <g v-for="(b, i) in chart.bars" :key="i">
+          <rect :x="b.x" :y="b.y" :width="b.w" :height="b.h" rx="3" :fill="color" class="bar-rect">
+            <title>{{ b.title || (b.label + '：' + b.count + (b.share != null ? ' · ' + b.share + '%' : '')) }}</title>
+          </rect>
+          <text :x="b.cx" :y="b.y - 5" text-anchor="middle" class="axis bar-val">{{ b.count }}</text>
+          <text :x="b.cx" :y="chart.H - chart.padB + 14" text-anchor="middle" class="axis bar-label">{{ b.label.length > 9 ? b.label.slice(0, 9) + '…' : b.label }}</text>
+          <text v-if="b.share != null" :x="b.cx" :y="chart.H - chart.padB + 28" text-anchor="middle" class="axis muted">{{ b.share }}%</text>
+        </g>
+      </svg>
+      <div class="chart-note muted">共 {{ chart.total }} · 悬停柱体查看明细</div>
+    </div>
+    <div v-else class="muted">暂无可绘图数据。</div>`,
+};
+
+/* 双轴线图：左轴 bars（柱状，如商品数），右轴 line（折线，如均价）。items: [{label, bar, line}] */
+const DualAxisChart = {
+  props: {
+    items: { type: Array, default: () => [] },
+    height: { type: Number, default: 240 },
+    barLabel: { type: String, default: "数量" },
+    lineLabel: { type: String, default: "均价" },
+    maxRows: { type: Number, default: 12 },
+  },
+  setup(props) {
+    const chart = computed(() => {
+      const rows = (props.items || []).filter((r) => r && (r.bar || 0) > 0).slice(0, props.maxRows);
+      if (!rows.length) return null;
+      const W = 720, padL = 46, padR = 52, padT = 14, padB = 34;
+      const H = props.height, iw = W - padL - padR, ih = H - padT - padB;
+      const maxBar = Math.max(...rows.map((r) => r.bar), 1);
+      const lineVals = rows.map((r) => r.line).filter((v) => v != null);
+      const maxLine = lineVals.length ? Math.max(...lineVals) : 0;
+      const minLine = lineVals.length ? Math.min(...lineVals) : 0;
+      const span = Math.max(maxLine - minLine, 1e-9);
+      const step = iw / rows.length;
+      const bw = Math.max(10, Math.min(52, step * 0.55));
+      const yBar = (v) => padT + ih - (v / maxBar) * ih;
+      const yLine = (v) => padT + ih - ((v - minLine) / span) * ih * 0.86 - ih * 0.07;
+      const grid = [0, 0.25, 0.5, 0.75, 1].map((f) => ({ y: padT + ih * (1 - f), v: Math.round(maxBar * f) }));
+      const bars = rows.map((r, i) => ({ x: padL + step * i + (step - bw) / 2, y: yBar(r.bar), w: bw, h: ih - (yBar(r.bar) - padT), v: r.bar }));
+      const pts = rows.map((r, i) => ({ x: padL + step * i + step / 2, y: r.line == null ? null : yLine(r.line), v: r.line, label: r.label }));
+      const lineD = pts.filter((p) => p.y !== null).map((p, i) => (i === 0 ? "M" : "L") + p.x.toFixed(1) + " " + p.y.toFixed(1)).join(" ");
+      return { W, H, padL, padR, padB, grid, bars, pts, lineD, hasLine: lineVals.length > 0, maxLine, minLine, rows };
+    });
+    return { chart };
+  },
+  template: `
+    <div class="bar-chart" v-if="chart">
+      <svg :viewBox="'0 0 ' + chart.W + ' ' + chart.H" preserveAspectRatio="xMidYMid meet">
+        <line v-for="(g, gi) in chart.grid" :key="'g' + gi" :x1="chart.padL" :x2="chart.W - chart.padR" :y1="g.y" :y2="g.y" class="grid"/>
+        <text v-for="(g, gi) in chart.grid" :key="'gt' + gi" :x="chart.padL - 8" :y="g.y + 4" text-anchor="end" class="axis">{{ g.v }}</text>
+        <g v-for="(b, i) in chart.bars" :key="'b' + i">
+          <rect :x="b.x" :y="b.y" :width="b.w" :height="b.h" rx="3" fill="var(--neon)" opacity="0.85" class="bar-rect">
+            <title>{{ chart.rows[i].label }}：{{ b.v }}</title>
+          </rect>
+          <text :x="b.x + b.w / 2" :y="b.y - 5" text-anchor="middle" class="axis bar-val">{{ b.v }}</text>
+          <text :x="b.x + b.w / 2" :y="chart.H - chart.padB + 15" text-anchor="middle" class="axis bar-label">{{ chart.rows[i].label.length > 9 ? chart.rows[i].label.slice(0, 9) + '…' : chart.rows[i].label }}</text>
+        </g>
+        <template v-if="chart.hasLine">
+          <path :d="chart.lineD" fill="none" stroke="var(--cyan)" stroke-width="2"/>
+          <circle v-for="(p, i) in chart.pts.filter(p => p.y !== null)" :key="'p' + i" :cx="p.x" :cy="p.y" r="3" fill="var(--cyan)">
+            <title>{{ p.label }}：{{ p.v }}</title>
+          </circle>
+          <text :x="chart.W - chart.padR + 8" :y="chart.padL" class="axis" fill="var(--cyan)">{{ chart.maxLine }}</text>
+          <text :x="chart.W - chart.padR + 8" :y="chart.H - chart.padB" class="axis" fill="var(--cyan)">{{ chart.minLine }}</text>
+        </template>
+      </svg>
+      <div class="legend">
+        <span><span class="lg" style="background:var(--neon)"></span>{{ barLabel }}</span>
+        <span v-if="chart.hasLine"><span class="lg" style="background:var(--cyan)"></span>{{ lineLabel }}</span>
+      </div>
+    </div>
+    <div v-else class="muted">暂无可绘图数据。</div>`,
+};
+
+
+/* 明细 JSON 渲染：把 AI 回复里的 JSON 代码块转成表格，原始 JSON 折叠保留 */
+const _esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const _cellText = (v) => {
+  if (v === null || v === undefined || v === "") return "—";
+  if (typeof v === "object") {
+    const s = JSON.stringify(v);
+    return s.length > 80 ? s.slice(0, 80) + "…" : s;
+  }
+  return String(v);
+};
+const _tryJson = (raw) => {
+  const t = String(raw || "").trim();
+  if (!t || !/^[[{]/.test(t)) return null;
+  try {
+    const d = JSON.parse(t);
+    return d && typeof d === "object" ? d : null;
+  } catch { return null; }
+};
+const _jsonTable = (rows, maxRows = 200) => {
+  if (!Array.isArray(rows) || !rows.length) return '<div class="json-empty">空数组</div>';
+  const cols = [];
+  rows.forEach((r) => { if (r && typeof r === "object" && !Array.isArray(r)) Object.keys(r).forEach((k) => { if (!cols.includes(k)) cols.push(k); }); });
+  if (!cols.length) return `<div class="json-chips">${rows.map((r) => `<code>${_esc(_cellText(r))}</code>`).join("")}</div>`;
+  const shown = rows.slice(0, maxRows);
+  const head = cols.map((c) => `<th>${_esc(c)}</th>`).join("");
+  const body = shown.map((r) => `<tr>${cols.map((c) => {
+    const v = r ? r[c] : undefined;
+    const cls = typeof v === "number" ? ' class="num"' : "";
+    return `<td${cls}>${_esc(_cellText(v))}</td>`;
+  }).join("")}</tr>`).join("");
+  const more = rows.length > shown.length
+    ? `<div class="json-more">共 ${rows.length} 行，表格仅展示前 ${shown.length} 行，完整数据见下方原始 JSON</div>` : "";
+  return `<div class="json-table-wrap"><table class="json-table"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>${more}`;
+};
+const _jsonView = (data) => {
+  if (Array.isArray(data)) return _jsonTable(data);
+  if (!data || typeof data !== "object") return `<pre>${_esc(JSON.stringify(data, null, 2))}</pre>`;
+  const scalars = [];
+  const arrays = [];
+  Object.entries(data).forEach(([k, v]) => {
+    if (Array.isArray(v) && v.some((x) => x && typeof x === "object")) arrays.push([k, v]);
+    else scalars.push([k, v]);
+  });
+  let html = "";
+  if (scalars.length) {
+    html += `<div class="json-table-wrap"><table class="json-table kv"><tbody>${scalars.map(([k, v]) =>
+      `<tr><th>${_esc(k)}</th><td>${_esc(_cellText(v))}</td></tr>`).join("")}</tbody></table></div>`;
+  }
+  arrays.forEach(([k, arr]) => { html += `<div class="json-caption">${_esc(k)} · ${arr.length} 条</div>${_jsonTable(arr)}`; });
+  return html || '<div class="json-empty">空对象</div>';
+};
+const _jsonBlock = (data, raw) =>
+  `<div class="json-block">${_jsonView(data)}<details class="json-raw"><summary>查看原始 JSON（${raw.length} 字符）</summary><pre><code>${_esc(raw)}</code></pre></details></div>`;
+const _enhanceJson = (html) => {
+  if (!html || !/<pre>|<p>/.test(html)) return html;
+  const doc = new DOMParser().parseFromString(`<div id="__r">${html}</div>`, "text/html");
+  doc.querySelectorAll("pre > code").forEach((code) => {
+    const data = _tryJson(code.textContent);
+    if (!data) return;
+    const holder = doc.createElement("div");
+    holder.innerHTML = _jsonBlock(data, code.textContent);
+    code.closest("pre").replaceWith(holder.firstElementChild);
+  });
+  // 模型未用代码块、直接输出大段 JSON 时，同样转表格
+  doc.querySelectorAll("p").forEach((p) => {
+    const raw = p.textContent.trim();
+    if (raw.length < 200) return;
+    const data = _tryJson(raw);
+    if (!data) return;
+    const holder = doc.createElement("div");
+    holder.innerHTML = _jsonBlock(data, raw);
+    p.replaceWith(holder.firstElementChild);
+  });
+  return doc.getElementById("__r").innerHTML;
+};
+const renderMarkdown = (text) => {
+  const t = String(text || "");
+  const whole = _tryJson(t);
+  if (whole) return _jsonBlock(whole, t);
+  return _enhanceJson(marked.parse(t));
+};
+
+/* 站点类型细分：用于发现向导多选；cap 标注当前采集能力 */
+const SITE_TYPE_GROUPS = [
+  {
+    key: "independent",
+    label: "独立站 · 可全店采集",
+    desc: "开放商品接口，支持商品/价格/分类/库存全量同步",
+    items: [{ code: "shopify", label: "Shopify", cap: "products.json" }],
+  },
+  {
+    key: "independent_other",
+    label: "独立站 · 页面抓取",
+    desc: "可识别建站平台，当前需按页面抓取或扩展采集",
+    items: [
+      { code: "woocommerce", label: "WooCommerce", cap: "页面" },
+      { code: "bigcommerce", label: "BigCommerce", cap: "页面" },
+      { code: "magento", label: "Magento / Adobe Commerce", cap: "页面" },
+      { code: "shopline", label: "SHOPLINE", cap: "页面" },
+      { code: "shoplazza", label: "SHOPLAZZA", cap: "页面" },
+      { code: "shopware", label: "Shopware", cap: "页面" },
+      { code: "squarespace", label: "Squarespace", cap: "页面" },
+      { code: "wix", label: "Wix", cap: "页面" },
+      { code: "prestashop", label: "PrestaShop", cap: "页面" },
+      { code: "opencart", label: "OpenCart", cap: "页面" },
+    ],
+  },
+  {
+    key: "marketplace",
+    label: "平台店铺 · 需 API 凭证",
+    desc: "需在「采集质量」里配置凭证，当前默认关闭",
+    items: [
+      { code: "amazon", label: "Amazon", cap: "凭证" },
+      { code: "ebay", label: "eBay", cap: "凭证" },
+      { code: "walmart", label: "Walmart", cap: "凭证" },
+      { code: "etsy", label: "Etsy", cap: "凭证" },
+      { code: "aliexpress", label: "AliExpress", cap: "凭证" },
+      { code: "temu", label: "Temu", cap: "凭证" },
+    ],
+  },
+  {
+    key: "other",
+    label: "其他类型",
+    desc: "无法识别平台时归入未知；B2B 批发站需单独配置",
+    items: [
+      { code: "unknown", label: "未知 / 自建站" },
+      { code: "independent", label: "全部独立站", cap: "不限平台" },
+      { code: "marketplace", label: "全部平台店铺", cap: "不限平台" },
+    ],
+  },
+];
+
+
+const SITE_TYPE_LABELS = {};
+SITE_TYPE_GROUPS.forEach((g) => g.items.forEach((i) => { SITE_TYPE_LABELS[i.code] = i.label; }));
+
+const PRESET_SEEDS = [
+  { group: "激光雕刻 / 3D 打印", items: [
+    { label: "xTool", domain: "xtool.com" }, { label: "Ortur", domain: "ortur.net" },
+    { label: "ACMer", domain: "acmer.com" }, { label: "Atomstack", domain: "atomstack.com" },
+    { label: "Creality", domain: "creality.com" },
+  ] },
+  { group: "服装鞋履", items: [
+    { label: "Tecovas", domain: "tecovas.com" }, { label: "Allbirds", domain: "allbirds.com" },
+    { label: "Everlane", domain: "everlane.com" }, { label: "Gymshark", domain: "gymshark.com" },
+    { label: "Fashion Nova", domain: "fashionnova.com" },
+  ] },
+  { group: "家居生活", items: [
+    { label: "Ruggable", domain: "ruggable.com" }, { label: "Brooklinen", domain: "brooklinen.com" },
+    { label: "Article", domain: "article.com" }, { label: "Burrow", domain: "burrow.com" },
+  ] },
+  { group: "美妆个护", items: [
+    { label: "Glossier", domain: "glossier.com" }, { label: "Fenty Beauty", domain: "fentybeauty.com" },
+    { label: "The Ordinary", domain: "theordinary.com" }, { label: "Tower 28", domain: "tower28beauty.com" },
+  ] },
+  { group: "户外运动", items: [
+    { label: "Patagonia", domain: "patagonia.com" }, { label: "REI", domain: "rei.com" },
+    { label: "Alo Yoga", domain: "aloyoga.com" }, { label: "Vuori", domain: "vuoriclothing.com" },
+  ] },
+  { group: "3C / 小家电", items: [
+    { label: "Anker", domain: "anker.com" }, { label: "Wyze", domain: "wyze.com" },
+    { label: "Nomad", domain: "nomadgoods.com" }, { label: "Twelve South", domain: "twelvesouth.com" },
+  ] },
+  { group: "宠物", items: [
+    { label: "BarkBox", domain: "barkbox.com" }, { label: "Wild One", domain: "wildone.com" },
+    { label: "Maxbone", domain: "maxbone.com" }, { label: "Chewy", domain: "chewy.com" },
+  ] },
+  { group: "食品饮料", items: [
+    { label: "Liquid Death", domain: "liquiddeath.com" }, { label: "Death Wish Coffee", domain: "deathwishcoffee.com" },
+    { label: "Olipop", domain: "drinkolipop.com" }, { label: "Magic Spoon", domain: "magicspoon.com" },
+  ] },
+  { group: "珠宝配饰", items: [
+    { label: "Mejuri", domain: "mejuri.com" }, { label: "Gorjana", domain: "gorjana.com" },
+    { label: "BaubleBar", domain: "baublebar.com" }, { label: "Alex and Ani", domain: "alexandani.com" },
+  ] },
+];
+
+/* ---------- 工作台：P07/P08/P09 待办合一 ---------- */
+const Desk = {
+  setup() {
+    const globalScope = inject("globalScope");
+    const loading = ref(false);
+    const counts = ref({ events: 0, demands: 0, opportunities: 0, workflows: 0 });
+    const events = ref([]);
+    const demands = ref([]);
+    const opportunities = ref([]);
+    const workflows = ref([]);
+    const scopeSites = ref(0);
+    const go = (v) => window.dispatchEvent(new CustomEvent("goto-view", { detail: { view: v } }));
+    const evLabel = { PRICE_DOWN: "降价", PRICE_UP: "涨价", PRODUCT_NEW: "新上架", PRODUCT_CHANGE: "商品变化", PRODUCT_DELISTED: "下架" };
+    const load = async () => {
+      loading.value = true;
+      try {
+        const ids = await inScopeCompetitorSet(globalScope);
+        const compQs = scopeQueryString(globalScope).replace(/^\?/, "");
+        const compUrl = "/api/p02/competitors" + (compQs ? `?${compQs}` : "");
+        const [comps, evRaw, dem, opp, runs] = await Promise.all([
+          api.get(compUrl).catch(() => []),
+          api.get("/api/competitor-events?status=open&severity=critical,high&sort=severity&order=desc&limit=300"),
+          api.get("/api/demand-candidates?status=draft&sort=score&order=desc"),
+          api.get("/api/opportunities?status=draft&sort=score&order=desc"),
+          api.get("/api/workflows/runs?status=pending_approval").catch(() => ({ items: [] })),
+        ]);
+        scopeSites.value = (comps || []).length;
+        const filterScope = (row) => {
+          if (!ids || !ids.size) return true;
+          const cid = row.competitor_id;
+          return cid == null || ids.has(cid);
+        };
+        const evAll = (evRaw || []).filter(filterScope);
+        const demAll = ((dem && dem.items) || []).filter(filterScope);
+        const oppAll = ((opp && opp.items) || []).filter(filterScope);
+        events.value = evAll.slice(0, 10);
+        demands.value = demAll.slice(0, 8);
+        opportunities.value = oppAll.slice(0, 8);
+        workflows.value = (runs && runs.items) || [];
+        counts.value = {
+          events: evAll.length,
+          demands: demAll.length,
+          opportunities: oppAll.length,
+          workflows: workflows.value.length,
+        };
+      } finally {
+        loading.value = false;
+      }
+    };
+    const scopeTip = computed(() => {
+      const parts = [];
+      if (globalScope.industry) parts.push(globalScope.industry);
+      if (globalScope.market) parts.push(globalScope.market);
+      if (!parts.length) return `全库 · ${scopeSites.value} 个竞品站点`;
+      return `当前范围 · ${parts.join(" / ")} · ${scopeSites.value} 个站点`;
+    });
+    onMounted(load);
+    watch(() => [globalScope.industry, globalScope.market], load);
+    return { loading, counts, events, demands, opportunities, workflows, scopeTip, go, evLabel, SEVERITY_COLOR };
+  },
+  template: `
+  <div v-loading="loading">
+    <h2 class="page-title">工作台</h2>
+    <div class="page-sub">待办驱动 · 监控事件 → 用户需求 → 商业机会 · {{ scopeTip }}</div>
+    <div class="stat-grid desk-kpis">
+      <div class="stat-card clickable" @click="go('p07')">
+        <div class="label">待处理事件</div><div class="num">{{ counts.events }}</div>
+        <div class="sub">严重度 critical / high · 未处理</div>
+      </div>
+      <div class="stat-card clickable" @click="go('p08')">
+        <div class="label">待评审需求</div><div class="num">{{ counts.demands }}</div>
+        <div class="sub">状态 draft</div>
+      </div>
+      <div class="stat-card clickable" @click="go('p09')">
+        <div class="label">待评审机会</div><div class="num">{{ counts.opportunities }}</div>
+        <div class="sub">状态 draft</div>
+      </div>
+      <div class="stat-card clickable" @click="go('p09')">
+        <div class="label">工作流审批</div><div class="num">{{ counts.workflows }}</div>
+        <div class="sub">机会生成待人工确认</div>
+      </div>
+    </div>
+    <div class="desk-split">
+      <div class="panel">
+        <div class="desk-panel-head"><h3>竞品监控事件</h3><el-button size="small" text type="primary" @click="go('p07')">全部 →</el-button></div>
+        <el-table :data="events" size="small" empty-text="暂无待办事件">
+          <el-table-column label="严重度" width="88">
+            <template #default="{ row }"><span :style="{ color: SEVERITY_COLOR[row.severity] || '#8b97a8' }">{{ row.severity }}</span></template>
+          </el-table-column>
+          <el-table-column label="类型" width="88"><template #default="{ row }">{{ evLabel[row.event_type] || row.event_type }}</template></el-table-column>
+          <el-table-column prop="change_summary" label="摘要" show-overflow-tooltip/>
+          <el-table-column prop="detected_at" label="时间" width="108">
+            <template #default="{ row }"><span class="muted">{{ (row.detected_at || '').slice(0, 10) }}</span></template>
+          </el-table-column>
+        </el-table>
+      </div>
+      <div class="panel">
+        <div class="desk-panel-head"><h3>用户需求</h3><el-button size="small" text type="primary" @click="go('p08')">全部 →</el-button></div>
+        <el-table :data="demands" size="small" empty-text="暂无 draft 需求 · 可在需求中心生成">
+          <el-table-column prop="title" label="需求" show-overflow-tooltip/>
+          <el-table-column prop="demand_score" label="分" width="56" align="right"/>
+          <el-table-column prop="category" label="主题" width="100"/>
+        </el-table>
+      </div>
+      <div class="panel">
+        <div class="desk-panel-head"><h3>商业机会</h3><el-button size="small" text type="primary" @click="go('p09')">全部 →</el-button></div>
+        <el-table :data="opportunities" size="small" empty-text="暂无 draft 机会 · 可在机会中心生成">
+          <el-table-column prop="title" label="机会" show-overflow-tooltip/>
+          <el-table-column prop="total_score" label="分" width="56" align="right"/>
+          <el-table-column prop="category" label="类目" width="100"/>
+        </el-table>
+      </div>
+    </div>
+    <div class="panel" v-if="workflows.length">
+      <div class="desk-panel-head"><h3>工作流待审批</h3></div>
+      <el-table :data="workflows" size="small">
+        <el-table-column prop="id" label="ID" width="64"/>
+        <el-table-column prop="workflow_type" label="类型" width="140"/>
+        <el-table-column prop="status" label="状态" width="120"/>
+        <el-table-column prop="created_at" label="创建" width="120">
+          <template #default="{ row }"><span class="muted">{{ (row.created_at || '').slice(0, 10) }}</span></template>
+        </el-table-column>
+      </el-table>
+    </div>
+    <div class="desk-quick">
+      <span class="muted">快捷入口</span>
+      <el-button size="small" @click="go('p01')">总览</el-button>
+      <el-button size="small" @click="go('p02')">竞品采集</el-button>
+      <el-button size="small" @click="go('p05')">VOC</el-button>
+      <el-button size="small" @click="go('p13')">趋势</el-button>
+      <el-button size="small" @click="go('console')">AI 控制台</el-button>
+    </div>
+  </div>`,
+};
+
 const Main = {
   setup() {
-    // 深链：?view=p01 直达指定页面（console/p00..p13），便于文档引用与分享
+    // 深链：?view=p01 直达指定页面（desk/console/p00..p13）
     const _v = new URLSearchParams(location.search).get("view");
-    const _views = new Set(["console", "p00", "p01", "p02", "p03", "p04", "p05", "p06", "p07", "p08", "p09", "p10", "p11", "p12", "p13"]);
-    const view = ref(_views.has(_v) ? _v : "console");
+    const _views = new Set(["desk", "console", "p00", "p01", "p02", "p03", "p04", "p05", "p06", "p07", "p08", "p09", "p10", "p11", "p12", "p13"]);
+    const view = ref(_views.has(_v) ? _v : "desk");
     const status = ref({ db: false, ollama: false, ollama_models: [], extension: {}, price_monitor: {} });
+
+    const globalScope = reactive({
+      industry: qGet(SCOPE_INDUSTRY) || "",
+      market: qGet(SCOPE_MARKET) || "",
+    });
+    watch(
+      () => [globalScope.industry, globalScope.market],
+      () => qSet({ [SCOPE_INDUSTRY]: globalScope.industry, [SCOPE_MARKET]: globalScope.market }),
+    );
+    const resetGlobalScope = () => {
+      globalScope.industry = "";
+      globalScope.market = "";
+    };
+    const showGlobalScope = computed(() => !["console", "p00", "p10", "p11", "p12"].includes(view.value));
+    provide("globalScope", globalScope);
 
     const refreshStatus = () => api.get("/api/status").then((d) => (status.value = d)).catch(() => {});
     onMounted(() => { refreshStatus(); setInterval(refreshStatus, 15000); });
+    watch(view, (v) => qSet({ view: v === "desk" ? "" : v }));
 
     // §19.3 报告会话绑定：P06 点击「会话」→ 跳控制台并打开对应会话
     window.addEventListener("open-chat-session", (e) => { window.__pendingChatSession = e.detail && e.detail.id; view.value = "console"; });
+    // 页面间跳转（如商品工作台「新建分析任务」→ 竞品页）
+    window.addEventListener("goto-view", (e) => {
+      const v = e.detail && e.detail.view;
+      if (v && _views.has(v)) view.value = v;
+    });
 
     // §20.3 AI 引擎三态：就绪 / 缺模型（可界面内下载）/ 程序兜底
     const engineLamp = computed(() => (status.value.ollama && status.value.active_model ? "ok" : status.value.ollama ? "warn" : "bad"));
@@ -46,28 +600,54 @@ const Main = {
       return e.connected ? `在线 ${e.version || ""}` : "未连接";
     });
 
-    return { view, status, refreshStatus, engineLamp, engineText, crawlerLamp, crawlerText, extLamp, extText };
+    return {
+      view, status, refreshStatus, engineLamp, engineText, crawlerLamp, crawlerText, extLamp, extText,
+      globalScope, showGlobalScope, resetGlobalScope,
+    };
   },
   template: `
   <div class="layout">
     <div class="sidebar">
-      <div class="brand"><span class="dot"></span>竞品雷达 AI</div>
-      <el-menu :default-active="view" class="menu" @select="v => view = v">
+      <div class="brand">
+        <span class="logo-badge">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <circle cx="12" cy="12" r="10" stroke="#ccff00" stroke-width="2"/>
+            <path d="M12 7 L15 13 L12 11 L9 13 Z" fill="#ccff00"/>
+            <circle cx="12" cy="12" r="3" fill="#ccff00" opacity=".35"/>
+          </svg>
+        </span>
+        <div class="brand-text">
+          <div class="brand-cn">商擎 AI</div>
+          <div class="brand-en">BIZENGINE</div>
+        </div>
+      </div>
+      <el-menu :default-active="view" class="menu menu-grouped" @select="v => view = v">
+        <el-menu-item index="desk"><el-icon><HomeFilled/></el-icon>工作台</el-menu-item>
         <el-menu-item index="console"><el-icon><ChatLineSquare/></el-icon>AI 控制台</el-menu-item>
-        <el-menu-item index="p00"><el-icon><Share/></el-icon>系统架构</el-menu-item>
-        <el-menu-item index="p01"><el-icon><Odometer/></el-icon>总览</el-menu-item>
-        <el-menu-item index="p02"><el-icon><OfficeBuilding/></el-icon>竞品</el-menu-item>
-        <el-menu-item index="p03"><el-icon><Goods/></el-icon>商品</el-menu-item>
-        <el-menu-item index="p04"><el-icon><DataLine/></el-icon>广告</el-menu-item>
-        <el-menu-item index="p05"><el-icon><ChatDotRound/></el-icon>VOC 评论</el-menu-item>
-        <el-menu-item index="p07"><el-icon><Bell/></el-icon>竞品监控事件</el-menu-item>
-        <el-menu-item index="p08"><el-icon><Aim/></el-icon>用户需求中心</el-menu-item>
-        <el-menu-item index="p09"><el-icon><TrendCharts/></el-icon>商业机会中心</el-menu-item>
-        <el-menu-item index="p13"><el-icon><Histogram/></el-icon>趋势分析</el-menu-item>
-        <el-menu-item index="p06"><el-icon><Document/></el-icon>AI 市场报告</el-menu-item>
-        <el-menu-item index="p10"><el-icon><Monitor/></el-icon>SaaS 情报</el-menu-item>
-        <el-menu-item index="p11"><el-icon><Platform/></el-icon>App / 插件市场</el-menu-item>
-        <el-menu-item index="p12"><el-icon><Box/></el-icon>B2B 工业品</el-menu-item>
+        <el-menu-item-group><template #title>数据底座</template>
+          <el-menu-item index="p02"><el-icon><OfficeBuilding/></el-icon>竞品</el-menu-item>
+          <el-menu-item index="p03"><el-icon><Goods/></el-icon>商品</el-menu-item>
+          <el-menu-item index="p04"><el-icon><DataLine/></el-icon>广告</el-menu-item>
+          <el-menu-item index="p05"><el-icon><ChatDotRound/></el-icon>VOC 评论</el-menu-item>
+        </el-menu-item-group>
+        <el-menu-item-group><template #title>监控洞察</template>
+          <el-menu-item index="p01"><el-icon><Odometer/></el-icon>总览</el-menu-item>
+          <el-menu-item index="p07"><el-icon><Bell/></el-icon>竞品监控事件</el-menu-item>
+          <el-menu-item index="p13"><el-icon><Histogram/></el-icon>趋势分析</el-menu-item>
+        </el-menu-item-group>
+        <el-menu-item-group><template #title>决策输出</template>
+          <el-menu-item index="p08"><el-icon><Aim/></el-icon>用户需求中心</el-menu-item>
+          <el-menu-item index="p09"><el-icon><TrendCharts/></el-icon>商业机会中心</el-menu-item>
+          <el-menu-item index="p06"><el-icon><Document/></el-icon>AI 市场报告</el-menu-item>
+        </el-menu-item-group>
+        <el-menu-item-group><template #title>行业扩展</template>
+          <el-menu-item index="p10"><el-icon><Monitor/></el-icon>SaaS 情报</el-menu-item>
+          <el-menu-item index="p11"><el-icon><Platform/></el-icon>App / 插件</el-menu-item>
+          <el-menu-item index="p12"><el-icon><Box/></el-icon>B2B 工业品</el-menu-item>
+        </el-menu-item-group>
+        <el-menu-item-group><template #title>系统</template>
+          <el-menu-item index="p00"><el-icon><Share/></el-icon>系统架构</el-menu-item>
+        </el-menu-item-group>
       </el-menu>
       <div class="statusbar">
         <div class="row"><span class="lamp" :class="status.db ? 'ok' : 'bad'"></span> 数据库</div>
@@ -79,7 +659,13 @@ const Main = {
       </div>
     </div>
     <div class="main">
-      <Console v-if="view === 'console'" :status="status" @navigate="v => view = v" @refresh-status="refreshStatus"/>
+      <div v-if="showGlobalScope" class="main-scope-wrap">
+        <ScopeBar v-model:industry="globalScope.industry" v-model:market="globalScope.market"
+          show-reset @reset="resetGlobalScope"/>
+        <span class="muted main-scope-tip">全局分析范围 · 总览 / 竞品 / 工作台等待办随范围联动</span>
+      </div>
+      <Desk v-if="view === 'desk'"/>
+      <Console v-else-if="view === 'console'" :status="status" @navigate="v => view = v" @refresh-status="refreshStatus"/>
       <P00Arch v-else-if="view === 'p00'" @navigate="v => view = v"/>
       <P01 v-else-if="view === 'p01'"/>
       <P02 v-else-if="view === 'p02'"/>
@@ -98,46 +684,194 @@ const Main = {
   </div>`,
 };
 
+/* ---------- 分析范围栏（Phase 5 · 行业/市场服务端过滤） ---------- */
+const ScopeBar = {
+  props: {
+    industry: { type: String, default: "" },
+    market: { type: String, default: "" },
+    showReset: { type: Boolean, default: false },
+    scopeHint: { type: String, default: "" },
+  },
+  emits: ["update:industry", "update:market", "reset"],
+  setup(props, { expose }) {
+    const industries = ref([]);
+    const markets = ref([]);
+    onMounted(() => {
+      api.get("/api/v1/industries")
+        .then((d) => (industries.value = (Array.isArray(d) ? d : d.items || []).filter((i) => i.status === "active")))
+        .catch(() => {});
+      api.get("/api/v1/markets?status=active")
+        .then((d) => (markets.value = Array.isArray(d) ? d : d.items || []))
+        .catch(() => {});
+    });
+    const industryId = (code) => (industries.value.find((i) => i.code === code) || {}).id ?? null;
+    const marketId = (code) => (markets.value.find((m) => m.code === code) || {}).id ?? null;
+    expose({ industries, markets, industryId, marketId });
+    return { industries, markets };
+  },
+  template: `
+  <div class="scope-bar">
+    <span class="scope-label">分析范围</span>
+    <el-select :model-value="industry" placeholder="全部行业" clearable size="small" style="width:150px"
+      @update:model-value="v => $emit('update:industry', v || '')">
+      <el-option v-for="i in industries" :key="i.id" :label="i.name" :value="i.code"/>
+    </el-select>
+    <el-select :model-value="market" placeholder="全部市场" clearable size="small" style="width:170px"
+      @update:model-value="v => $emit('update:market', v || '')">
+      <el-option v-for="m in markets" :key="m.id" :label="m.name + ' · ' + m.code" :value="m.code"/>
+    </el-select>
+    <span v-if="scopeHint" class="scope-hint muted">{{ scopeHint }}</span>
+    <span v-else-if="industry || market" class="muted" style="font-size:12px">已启用服务端过滤</span>
+    <div class="scope-spacer"></div>
+    <el-button v-if="showReset" size="small" text @click="$emit('reset')">重置筛选</el-button>
+  </div>`,
+};
+
 /* ---------- P01 总览 ---------- */
 const P01 = {
   setup() {
-    const data = ref({ competitors: 0, products: 0, ads: 0, avg_price: 0, promo_ratio_pct: 0, avg_discount_pct: 0, hot_products: [], top_pain_points: [], topic_distribution: {}, opportunities: {} });
-    onMounted(() => api.get("/api/p01/overview").then((d) => (data.value = d)).catch(() => {}));
-    return { data };
+    const globalScope = inject("globalScope");
+    const loading = ref(false);
+    const data = ref({
+      competitors: 0, products: 0, stores: 0, ads: 0, reviews: 0,
+      avg_price: 0, promo_ratio_pct: 0, avg_discount_pct: 0,
+      hot_products: [], competitor_top: [], top_pain_points: [],
+      topic_distribution: {}, voc_summary: {}, snapshot_stats: null, opportunities: {}, filters: {},
+    });
+    const scopeHint = computed(() => {
+      const f = data.value.filters || {};
+      const parts = [];
+      if (f.industry_label || f.industry) parts.push(f.industry_label || f.industry);
+      if (f.market_label || f.market) parts.push(f.market_label || f.market);
+      if (!parts.length) return "全库 · 未限制行业/市场";
+      return `当前口径：${parts.join(" · ")}（竞品 ${data.value.competitors} · 商品 ${data.value.products}）`;
+    });
+    const vocMeta = computed(() => {
+      const v = data.value.voc_summary || {};
+      const pos = v.sentiment?.positive || v.sentiment?.Positive || 0;
+      const neg = v.sentiment?.negative || v.sentiment?.Negative || 0;
+      const analyzed = v.analyzed_unique || 0;
+      if (!analyzed) return "范围内暂无已分析评论";
+      return `已分析 ${analyzed} 条 · 正面 ${pos} · 负面 ${neg}`;
+    });
+    const gotoP02 = () => window.dispatchEvent(new CustomEvent("goto-view", { detail: { view: "p02" } }));
+    const fmtSnapshotDate = (iso) => {
+      if (!iso) return "—";
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return iso.slice(0, 10);
+      return `快照 ${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+    };
+    const load = async () => {
+      loading.value = true;
+      try {
+        const d = await api.get("/api/p01/overview" + scopeQueryString(globalScope));
+        data.value = d;
+      } catch { /* keep previous */ }
+      finally { loading.value = false; }
+    };
+    onMounted(load);
+    watch(() => [globalScope.industry, globalScope.market], load);
+    return {
+      loading, data, scopeHint, vocMeta, gotoP02, fmtSnapshotDate,
+    };
   },
   template: `
-  <div>
+  <div v-loading="loading">
     <h2 class="page-title">总览</h2>
-    <div class="stat-grid">
-      <div class="stat-card"><div class="label">竞品</div><div class="num">{{ data.competitors }}</div></div>
-      <div class="stat-card"><div class="label">商品</div><div class="num">{{ data.products }}</div></div>
-      <div class="stat-card"><div class="label">活跃广告</div><div class="num">{{ data.ads }}</div></div>
-      <div class="stat-card"><div class="label">平均价格</div><div class="num">\${{ data.avg_price }}</div></div>
-      <div class="stat-card"><div class="label">促销占比</div><div class="num">{{ data.promo_ratio_pct }}%</div></div>
-      <div class="stat-card"><div class="label">平均折扣</div><div class="num">{{ data.avg_discount_pct }}%</div></div>
-    </div>
-    <div class="panel"><h3>高热度产品</h3>
-      <el-table :data="data.hot_products" size="small">
-        <el-table-column prop="competitor" label="品牌" width="140"/>
-        <el-table-column prop="product" label="产品"/>
-        <el-table-column prop="price" label="价格" width="100"><template #default="{row}">\${{ row.price }}</template></el-table-column>
-        <el-table-column prop="review_count" label="评论" width="90"/>
-      </el-table>
-    </div>
-    <div class="panel"><h3>主要痛点（VOC 主题分布）</h3>
-      <div v-for="(v,k) in data.topic_distribution" :key="k" style="margin:8px 0">
-        <div style="display:flex;justify-content:space-between"><span>{{ k || '其他' }}</span><span>{{ v }}%</span></div>
-        <el-progress :percentage="v" :show-text="false" :color="'#4f8cff'"/>
+    <div class="page-sub">按顶栏「行业 → 市场」收敛指标 · {{ scopeHint }}</div>
+
+    <div class="p01-section-label">市场覆盖</div>
+    <div class="stat-grid p01-kpis">
+      <div class="stat-card p01-kpi">
+        <div class="label">竞品站点</div><div class="num">{{ data.competitors }}</div>
+        <div class="sub">已采集 {{ data.collected_sites || 0 }} · Shopify {{ data.shopify_sites || 0 }}</div>
       </div>
-      <div class="muted" style="margin-top:10px">
+      <div class="stat-card p01-kpi">
+        <div class="label">店铺 / 渠道</div><div class="num">{{ data.stores }}</div>
+        <div class="sub">多店铺竞品按 store 计数</div>
+      </div>
+      <div class="stat-card p01-kpi">
+        <div class="label">商品（active）</div><div class="num">{{ data.products.toLocaleString() }}</div>
+        <div class="sub" v-if="data.snapshot_stats">标价 {{ data.snapshot_stats.priced_product_count?.toLocaleString() }} · 有评 {{ data.snapshot_stats.reviewed_product_count?.toLocaleString() }}</div>
+        <div class="sub" v-else>快照未生成 · 可运行统计校准</div>
+      </div>
+      <div class="stat-card p01-kpi">
+        <div class="label">评论样本</div><div class="num">{{ (data.reviews || 0).toLocaleString() }}</div>
+        <div class="sub">{{ vocMeta }}</div>
+      </div>
+      <div class="stat-card p01-kpi">
+        <div class="label">活跃广告</div><div class="num">{{ data.ads }}</div>
+        <div class="sub">按竞品关联计数</div>
+      </div>
+    </div>
+
+    <div class="p01-section-label">价格与促销</div>
+    <div class="stat-grid p01-kpis p01-kpis-compact">
+      <div class="stat-card p01-kpi">
+        <div class="label">平均价格</div><div class="num">\${{ data.avg_price }}</div>
+      </div>
+      <div class="stat-card p01-kpi">
+        <div class="label">促销占比</div><div class="num">{{ data.promo_ratio_pct }}%</div>
+      </div>
+      <div class="stat-card p01-kpi">
+        <div class="label">平均折扣</div><div class="num">{{ data.avg_discount_pct }}%</div>
+      </div>
+      <div class="stat-card p01-kpi" v-if="data.snapshot_stats">
+        <div class="label">标准品类映射</div>
+        <div class="num" style="font-size:20px">{{ data.snapshot_stats.mapped_category_pct }}%</div>
+        <div class="sub">已映射 {{ data.snapshot_stats.mapped_category_count }} / {{ data.snapshot_stats.site_category_count }} 站类 · {{ fmtSnapshotDate(data.snapshot_stats.data_as_of) }}</div>
+      </div>
+    </div>
+
+    <div class="p01-split">
+      <div class="panel">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+          <h3 style="margin:0">竞品覆盖 TOP</h3>
+          <el-button size="small" text type="primary" @click="gotoP02">查看全部 →</el-button>
+        </div>
+        <el-table :data="data.competitor_top || []" size="small" empty-text="暂无竞品 · 请先在「竞品」页添加">
+          <el-table-column prop="name" label="品牌" min-width="120"/>
+          <el-table-column prop="market_label" label="市场" width="100"/>
+          <el-table-column prop="product_count" label="商品" width="72" align="right"/>
+          <el-table-column label="占比" width="88" align="right">
+            <template #default="{ row }">{{ row.share_pct }}%</template>
+          </el-table-column>
+          <el-table-column prop="ads_count" label="广告" width="64" align="right"/>
+          <el-table-column label="平台" width="88">
+            <template #default="{ row }">{{ row.is_shopify ? 'Shopify' : '其他' }}</template>
+          </el-table-column>
+        </el-table>
+      </div>
+      <div class="panel">
+        <h3>高热度产品</h3>
+        <p class="muted" style="margin:-4px 0 10px;font-size:12px">评论 + 快照变动 · 范围内 TOP 8</p>
+        <el-table :data="data.hot_products" size="small" empty-text="暂无热品 · 需采集评论与多期快照">
+          <el-table-column prop="competitor" label="品牌" width="120"/>
+          <el-table-column prop="product" label="产品" show-overflow-tooltip/>
+          <el-table-column prop="price" label="价格" width="88"><template #default="{row}">\${{ row.price }}</template></el-table-column>
+          <el-table-column prop="review_count" label="评论" width="72" align="right"/>
+        </el-table>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h3>主要痛点（VOC 主题分布）</h3>
+      <p class="muted" style="margin:-4px 0 10px;font-size:12px">{{ vocMeta }} · 汇总当前筛选范围内全部竞品</p>
+      <template v-if="Object.keys(data.topic_distribution || {}).length">
+        <div v-for="(v,k) in data.topic_distribution" :key="k" style="margin:8px 0">
+          <div style="display:flex;justify-content:space-between"><span>{{ k || '其他' }}</span><span>{{ v }}%</span></div>
+          <el-progress :percentage="Math.min(100, v)" :show-text="false" color="#00e5ff"/>
+        </div>
+      </template>
+      <div v-else class="muted">暂无已打标评论 · 可在「VOC 中心」批量分析。</div>
+      <div style="margin-top:10px">
         <template v-if="data.top_pain_points && data.top_pain_points.length">
-          <el-tag v-for="p in data.top_pain_points" :key="p.pain" effect="dark" style="margin:2px">{{ p.pain }}</el-tag>
+          <el-tag v-for="p in data.top_pain_points" :key="p.pain" effect="dark" style="margin:2px">{{ p.pain }} <span v-if="p.count" class="muted">({{ p.count }})</span></el-tag>
         </template>
-        <template v-else>暂无评论数据。</template>
       </div>
     </div>
     <div class="panel"><h3>市场机会速览</h3>
-      <div class="muted">{{ data.opportunities?.whitespace || '请先在「AI 市场报告」生成报告。' }}</div>
+      <div class="muted" style="white-space:pre-wrap;line-height:1.6">{{ data.opportunities?.whitespace || '请先在「AI 市场报告」生成报告。' }}</div>
     </div>
   </div>`,
 };
@@ -148,19 +882,208 @@ const P02 = {
     const rows = ref([]);
     const loading = ref(false);
     const form = reactive({ name: "", domain: "", industry: "" });
-    const load = () => { loading.value = true; api.get("/api/p02/competitors").then((d) => (rows.value = d)).finally(() => (loading.value = false)); };
+    const globalScope = inject("globalScope");
+    const fPlatform = ref("");
+    const fCrawl = ref("");
+    const keyword = ref("");
+    const selectedId = ref(null);
+    const tab = ref("overview");
+    const detail = ref(null);
+    const detailLoading = ref(false);
+    const addVisible = ref(false);
+    const industries = ref([]);
+    const markets = ref([]);
+
+    const crawlStatus = (r) => (r.product_count > 0 || r.last_crawl_at ? "collected" : (r.is_shopify ? "pending" : "unsupported"));
+    const filtered = computed(() => rows.value.filter((r) => {
+      if (fPlatform.value && (r.platform || "unknown") !== fPlatform.value) return false;
+      if (fCrawl.value && crawlStatus(r) !== fCrawl.value) return false;
+      const kw = keyword.value.trim().toLowerCase();
+      if (kw) {
+        const hay = `${r.name || ""} ${r.domain || ""} ${r.industry || ""}`.toLowerCase();
+        if (!hay.includes(kw)) return false;
+      }
+      return true;
+    }));
+    const groups = computed(() => {
+      const map = new Map();
+      for (const r of filtered.value) {
+        const label = r.market_label || "未标注市场";
+        if (!map.has(label)) map.set(label, []);
+        map.get(label).push(r);
+      }
+      const order = ["美国", "英国 / 欧洲", "欧洲"];
+      return [...map.entries()]
+        .sort((a, b) => {
+          const ia = order.indexOf(a[0]);
+          const ib = order.indexOf(b[0]);
+          return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib) || a[0].localeCompare(b[0]);
+        })
+        .map(([label, items]) => ({ label, items: items.slice().sort((x, y) => (y.product_count || 0) - (x.product_count || 0)) }));
+    });
+    const kpis = computed(() => {
+      const list = filtered.value;
+      const byPlatform = {};
+      list.forEach((r) => {
+        const k = r.platform_label || "unknown";
+        byPlatform[k] = (byPlatform[k] || 0) + 1;
+      });
+      const known = list.filter((r) => (r.platform || "unknown") !== "unknown").length;
+      const withCrawl = list.filter((r) => r.last_crawl_at);
+      const avgDays = withCrawl.length
+        ? withCrawl.reduce((s, r) => s + (Date.now() - new Date(r.last_crawl_at).getTime()) / 86400000, 0) / withCrawl.length
+        : null;
+      return {
+        total: list.length,
+        collected: list.filter((r) => crawlStatus(r) === "collected").length,
+        pending: list.filter((r) => crawlStatus(r) === "pending").length,
+        platformText: Object.entries(byPlatform).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k} ${v}`).join(" · ") || "暂无",
+        platformCoverage: list.length ? Math.round((known / list.length) * 100) : 0,
+        products: list.reduce((s, r) => s + (r.product_count || 0), 0),
+        ads: list.reduce((s, r) => s + (r.ads_count || 0), 0),
+        avgDays: avgDays === null ? null : Math.round(avgDays * 10) / 10,
+      };
+    });
+    const platformClass = (r) => {
+      const p = ((r && r.platform) || "unknown").toLowerCase();
+      if (p === "shopify") return "shopify";
+      return p === "unknown" ? "unknown" : "other";
+    };
+    const fmtPrice = (v) => (v === null || v === undefined ? "暂无数据" : `$${Number(v).toLocaleString()}`);
+    const fmtDate = (iso) => {
+      if (!iso) return "—";
+      const d = new Date(iso);
+      const p = (n) => String(n).padStart(2, "0");
+      return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+    };
+    const alertOf = (r) => {
+      if (r.last_crawl_at) {
+        const days = Math.floor((Date.now() - new Date(r.last_crawl_at).getTime()) / 86400000);
+        if (days >= 7) return `${days} 天未更新`;
+      }
+      if (!r.price_range) return "价格区间未获取";
+      if ((r.product_count || 0) < 5 && (r.review_count || 0) > 0) return "评论为主 · 商品数偏低";
+      return "";
+    };
+    const select = (id) => {
+      selectedId.value = id;
+      detailLoading.value = true;
+      detail.value = null;
+      api.get(`/api/p02/competitors/${id}/detail`)
+        .then((d) => (detail.value = d))
+        .catch(() => ElMessage.error("详情加载失败"))
+        .finally(() => (detailLoading.value = false));
+    };
+    const reloadDetail = () => { if (selectedId.value) select(selectedId.value); };
+    const catRows = computed(() => ((detail.value && detail.value.categories) || []).slice(0, 20));
+    const resetFilters = () => {
+      fPlatform.value = ""; fCrawl.value = ""; keyword.value = "";
+    };
+    const gotoView = (v) => window.dispatchEvent(new CustomEvent("goto-view", { detail: { view: v } }));
+
+    const load = () => {
+      loading.value = true;
+      api.get("/api/p02/competitors" + scopeQueryString(globalScope))
+        .then((d) => {
+          rows.value = Array.isArray(d) ? d : [];
+          if (!rows.value.some((r) => r.id === selectedId.value)) {
+            const first = filtered.value[0];
+            if (first) select(first.id);
+            else { selectedId.value = null; detail.value = null; }
+          }
+        })
+        .finally(() => (loading.value = false));
+    };
+
+    // 分类映射：手动创建（待审核）+ 批量批准高置信
+    const mapDialog = reactive({ visible: false, category: null, industries: [], categories: [], industryId: null, categoryId: null, saving: false });
+    const openMap = async (row) => {
+      Object.assign(mapDialog, { visible: true, category: row, industries: [], categories: [], industryId: null, categoryId: null, saving: false });
+      try {
+        const d = await api.get("/api/v1/industries");
+        mapDialog.industries = (Array.isArray(d) ? d : d.items || []).filter((i) => i.status === "active");
+      } catch { ElMessage.error("行业库加载失败"); }
+    };
+    const loadIndCats = async (industryId) => {
+      mapDialog.categoryId = null;
+      mapDialog.categories = [];
+      if (!industryId) return;
+      try {
+        const tree = await api.get(`/api/v1/industries/${industryId}/categories`);
+        const flat = [];
+        const walk = (nodes, depth) => (nodes || []).forEach((n) => {
+          flat.push({ id: n.id, name: `${"　".repeat(depth)}${n.name}`, code: n.code });
+          walk(n.children, depth + 1);
+        });
+        walk(tree, 0);
+        mapDialog.categories = flat;
+      } catch { ElMessage.error("标准品类加载失败"); }
+    };
+    const saveMap = async () => {
+      if (!mapDialog.category || !mapDialog.categoryId) return;
+      mapDialog.saving = true;
+      try {
+        await api.post("/api/v1/category-mappings", {
+          website_category_id: mapDialog.category.category_id,
+          industry_category_id: mapDialog.categoryId,
+          mapping_type: "manual",
+          confidence: 1.0,
+        });
+        ElMessage.success("已创建映射（待审核）");
+        mapDialog.visible = false;
+        reloadDetail();
+      } catch (e) {
+        ElMessage.error(e === 409 ? "该分类已存在映射" : "创建映射失败");
+      } finally { mapDialog.saving = false; }
+    };
+    const autoApprove = async () => {
+      try {
+        const r = await api.post("/api/v1/category-mappings/auto-approve", {});
+        ElMessage.success(`已自动批准 ${r.approved || 0} 条高置信映射`);
+        reloadDetail();
+      } catch { ElMessage.error("批量处理失败"); }
+    };
     const add = async () => {
       if (!form.domain) return;
       await api.post("/api/competitors", form);
+      ElMessage.success("已添加竞品");
       form.name = ""; form.domain = ""; form.industry = "";
+      addVisible.value = false;
       load();
     };
-    const crawl = (id, withReviews = false) => {
+    const crawling = reactive({}); // 正在采集的行：{ [id]: true }
+    const crawl = async (id, withReviews = false) => {
+      if (crawling[id]) return;
+      crawling[id] = true;
       const qs = withReviews ? "?fetch_reviews=true&review_max_pages=15" : "";
-      return api.post(`/api/competitors/${id}/crawl${qs}`).then(() => {
-        ElMessage.success(withReviews ? "全店+评论采集中（耗时较长）" : "采集队列已提交");
-        setTimeout(load, 2500);
-      });
+      ElMessage.info(withReviews ? "已开始全店+评论采集，耗时较长，请勿重复点击…" : "已开始采集，非 Shopify 站点按分类页 / 站点地图抓取，请勿重复点击…");
+      try {
+        const resp = await fetch(`/api/competitors/${id}/crawl${qs}`, { method: "POST" });
+        if (!resp.ok) {
+          let detail = "";
+          try { const j = await resp.json(); detail = (j && (j.detail || j.error)) || ""; } catch {}
+          throw new Error(detail || `请求失败（HTTP ${resp.status}）`);
+        }
+        const r = await resp.json();
+        const results = (r && r.results) || {};
+        let upserted = 0, failed = 0;
+        const hints = [];
+        Object.values(results).forEach((v) => {
+          if (!v || typeof v !== "object") return;
+          upserted += v.upserted || 0;
+          failed += v.failed || 0;
+          if (v.hint) hints.push(v.hint);
+        });
+        const text = [`写入/更新 ${upserted} 个商品`];
+        if (failed) text.push(`失败 ${failed} 个`);
+        if (hints.length) text.push(hints[0]);
+        (failed ? ElMessage.warning : ElMessage.success)(`采集完成：${text.join(" · ")}`);
+        load();
+      } catch (e) {
+        ElMessage.error(`采集失败：${(e && e.message) || e}`);
+      } finally {
+        crawling[id] = false;
+      }
     };
     const discover = async () => {
       const market = window.prompt("市场关键词（如 laser engraver），可留空：") || "";
@@ -286,40 +1209,205 @@ const P02 = {
       catch { ElMessage.error("数据质量加载失败"); }
       finally { qualityLoading.value = false; }
     };
-    onMounted(() => { load(); loadConnectors(); });
+    onMounted(() => {
+      load();
+      loadConnectors();
+      api.get("/api/v1/industries")
+        .then((d) => (industries.value = (Array.isArray(d) ? d : d.items || []).filter((i) => i.status === "active")))
+        .catch(() => {});
+      api.get("/api/v1/markets?status=active")
+        .then((d) => (markets.value = Array.isArray(d) ? d : d.items || []))
+        .catch(() => {});
+    });
+    watch(() => [globalScope.industry, globalScope.market], load);
     return {
-      rows, loading, form, add, crawl, discover, connectors, connectorsLoading, connectorsUpdated,
+      rows, loading, form, add, crawl, crawling, discover, connectors, connectorsLoading, connectorsUpdated,
       syncingPlatform, syncResult, loadConnectors, syncAll, statusType, statusText,
       credDialog, openCred, saveCred, quality, qualityLoading, qualityVisible, loadQuality,
+      fPlatform, fCrawl, keyword, filtered, groups, kpis, industries, markets,
+      selectedId, select, detail, detailLoading, tab, reloadDetail, resetFilters, gotoView, catRows,
+      platformClass, fmtPrice, fmtDate, alertOf, addVisible,
+      mapDialog, openMap, loadIndCat: loadIndCats, saveMap, autoApprove,
     };
   },
   template: `
   <div>
     <h2 class="page-title">竞品</h2>
-    <el-form inline>
-      <el-form-item label="名称"><el-input v-model="form.name" placeholder="xTool" style="width:140px"/></el-form-item>
-      <el-form-item label="域名"><el-input v-model="form.domain" placeholder="xtool.com" style="width:180px"/></el-form-item>
-      <el-form-item label="行业"><el-input v-model="form.industry" placeholder="激光雕刻机" style="width:150px"/></el-form-item>
-      <el-button type="primary" @click="add">+ 添加竞品</el-button>
-      <el-button @click="discover">自动发现</el-button>
-      <el-button @click="load">刷新</el-button>
-    </el-form>
-    <el-table :data="rows" v-loading="loading" size="small">
-      <el-table-column prop="name" label="品牌" width="130"/>
-      <el-table-column prop="domain" label="域名" width="160"/>
-      <el-table-column prop="country" label="国家" width="70"/>
-      <el-table-column prop="platform" label="平台" width="100"><template #default="{row}"><el-tag :type="row.is_shopify ? 'primary' : 'info'" size="small">{{ row.platform }}</el-tag></template></el-table-column>
-      <el-table-column prop="product_count" label="商品数" width="80"/>
-      <el-table-column label="价格区间" width="120"><template #default="{row}">\${{row.price_range[0]}}–\${{row.price_range[1]}}</template></el-table-column>
-      <el-table-column prop="main_categories" label="主要品类" min-width="160"><template #default="{row}"><span class="muted">{{ (row.main_categories||[]).join('，') }}</span></template></el-table-column>
-      <el-table-column prop="ads_count" label="广告" width="70"/>
-      <el-table-column label="操作" width="150">
-        <template #default="{row}">
-          <el-button size="small" type="primary" text @click="crawl(row.id)">采集全店</el-button>
-          <el-link :href="row.homepage_url" target="_blank" type="info">官网</el-link>
-        </template>
-      </el-table-column>
-    </el-table>
+    <div class="page-sub">从「行业 → 市场 → 竞品」逐层收敛 · 左侧选择竞品，右侧查看数据资产与采集健康度</div>
+
+    <div class="scope-bar p02-scopebar">
+      <span class="scope-label">站点筛选</span>
+      <el-select v-model="fPlatform" placeholder="全部平台" clearable size="small" style="width:130px">
+        <el-option label="Shopify" value="shopify"/>
+        <el-option label="未知 / 待确认" value="unknown"/>
+      </el-select>
+      <el-select v-model="fCrawl" placeholder="全部采集状态" clearable size="small" style="width:150px">
+        <el-option label="已采集" value="collected"/>
+        <el-option label="待采集" value="pending"/>
+        <el-option label="非 Shopify" value="unsupported"/>
+      </el-select>
+      <el-input v-model="keyword" placeholder="搜索品牌 / 域名" size="small" clearable style="width:180px"/>
+      <el-button size="small" text @click="resetFilters">重置筛选</el-button>
+      <div class="scope-spacer"></div>
+      <el-button size="small" type="primary" @click="addVisible = true">＋ 添加竞品</el-button>
+      <el-button size="small" @click="discover">自动发现</el-button>
+    </div>
+
+    <div class="stat-grid p02-kpis">
+      <div class="stat-card p02-kpi">
+        <div class="label">竞品总数</div><div class="num">{{ kpis.total }}</div>
+        <div class="sub">已采集 {{ kpis.collected }} · 待采集 {{ kpis.pending }}</div>
+      </div>
+      <div class="stat-card p02-kpi">
+        <div class="label">平台分布</div><div class="num" style="font-size:18px">{{ kpis.platformText }}</div>
+        <div class="sub">平台识别覆盖率 {{ kpis.platformCoverage }}%</div>
+      </div>
+      <div class="stat-card p02-kpi">
+        <div class="label">覆盖商品总量</div><div class="num">{{ kpis.products.toLocaleString() }}</div>
+        <div class="sub">仅统计 status=active</div>
+      </div>
+      <div class="stat-card p02-kpi">
+        <div class="label">广告素材</div><div class="num">{{ kpis.ads }}</div>
+        <div class="sub">按竞品关联广告计数</div>
+      </div>
+      <div class="stat-card p02-kpi">
+        <div class="label">平均更新时效</div>
+        <div class="num">{{ kpis.avgDays === null ? '暂无数据' : kpis.avgDays + ' 天' }}</div>
+        <div class="sub">已采集站点最近一次同步距今</div>
+      </div>
+    </div>
+
+    <div class="p02-split">
+      <div class="panel p02-list" v-loading="loading">
+        <div class="p02-list-head">竞品列表 <span class="muted">{{ filtered.length }} 个站点</span></div>
+        <div class="p02-groups">
+          <template v-for="g in groups" :key="g.label">
+            <div class="p02-group">{{ g.label }}<span>{{ g.items.length }}</span></div>
+            <div v-for="r in g.items" :key="r.id" class="site-item" :class="{ sel: r.id === selectedId }" @click="select(r.id)">
+              <div class="t">
+                <b>{{ r.domain || r.name }}</b>
+                <span class="tag" :class="platformClass(r)">{{ r.platform_label }}</span>
+                <span class="tag live" v-if="r.product_count > 0">live</span>
+              </div>
+              <div class="m">{{ r.product_count }} 商品 · {{ r.category_count }} 分类 · {{ r.last_crawl_at ? '同步于 ' + fmtDate(r.last_crawl_at) : '未采集' }}</div>
+              <div class="m" v-if="alertOf(r)"><span class="tag warn">{{ alertOf(r) }}</span></div>
+            </div>
+          </template>
+          <div v-if="!filtered.length" class="muted" style="padding:12px 4px">暂无匹配竞品，可调整筛选或添加竞品。</div>
+        </div>
+      </div>
+
+      <div class="panel p02-detail" v-loading="detailLoading">
+        <template v-if="detail">
+          <div class="detail-head">
+            <div style="min-width:0">
+              <h3>{{ detail.site.domain || detail.site.name }}</h3>
+              <div class="detail-meta">
+                <span class="tag" :class="platformClass(detail.site)">{{ detail.site.platform_label }}</span>
+                <span class="tag live" v-if="detail.site.stores">live</span>
+                <span class="muted">{{ detail.site.market_label }} · {{ detail.site.industry || '行业未标注' }} · {{ detail.site.last_crawl_at ? '最近采集 ' + fmtDate(detail.site.last_crawl_at) : '尚未采集' }} · {{ detail.site.stores }} 个店铺</span>
+              </div>
+            </div>
+            <div class="detail-actions">
+              <el-button size="small" type="primary" :loading="crawling[detail.site.id]" @click="crawl(detail.site.id)">采集全店</el-button>
+              <el-link :href="detail.site.homepage_url" target="_blank" type="info">官网 ↗</el-link>
+            </div>
+          </div>
+
+          <div class="tabs">
+            <button :class="{ on: tab === 'overview' }" @click="tab = 'overview'">站点概览</button>
+            <button :class="{ on: tab === 'cat' }" @click="tab = 'cat'">分类结构
+              <span class="tab-badge">覆盖 {{ detail.coverage.coverage_pct }}%</span>
+            </button>
+            <button :class="{ on: tab === 'price' }" @click="tab = 'price'">商品与价格带</button>
+            <button :class="{ on: tab === 'ads' }" @click="tab = 'ads'">广告概览</button>
+            <button :class="{ on: tab === 'crawl' }" @click="tab = 'crawl'">采集质量</button>
+          </div>
+
+          <div class="tabpane on" v-if="tab === 'overview'">
+            <div class="p02-mini-grid">
+              <div class="p02-mini"><div class="label">公开商品规模</div><div class="v">{{ detail.overview.products.toLocaleString() }}</div></div>
+              <div class="p02-mini"><div class="label">价格区间</div><div class="v" style="font-size:15px">{{ detail.overview.price_min === null ? '暂无数据' : fmtPrice(detail.overview.price_min) + ' – ' + fmtPrice(detail.overview.price_max) }}</div></div>
+              <div class="p02-mini"><div class="label">广告素材</div><div class="v">{{ detail.overview.ads }}</div></div>
+              <div class="p02-mini"><div class="label">评论样本</div><div class="v">{{ detail.overview.reviews.toLocaleString() }}<span class="sub" v-if="detail.overview.rating_avg"> · {{ detail.overview.rating_avg }}★</span></div></div>
+            </div>
+            <dual-axis-chart v-if="detail.main_categories && detail.main_categories.length"
+              :items="detail.main_categories.map(c => ({ label: c.name, bar: c.products, line: c.price_avg }))"
+              bar-label="商品数" line-label="均价" :height="230"/>
+            <table class="mini-table">
+              <thead><tr><th>主要品类</th><th class="num">商品数</th><th class="num">占比</th><th class="num">均价</th></tr></thead>
+              <tbody>
+                <tr v-for="c in detail.main_categories" :key="c.name">
+                  <td>{{ c.name }}<span class="muted" v-if="c.mapped_name"> → {{ c.mapped_name }}</span></td>
+                  <td class="num">{{ c.products }}</td>
+                  <td class="num">{{ c.share }}%</td>
+                  <td class="num">{{ c.price_avg === null ? '暂无数据' : fmtPrice(c.price_avg) }}</td>
+                </tr>
+                <tr v-if="!detail.main_categories.length"><td colspan="4" class="muted">暂无分类数据</td></tr>
+              </tbody>
+            </table>
+            <div class="note">未获取字段统一显示「暂无数据」，不使用 0 代替。</div>
+          </div>
+
+          <div class="tabpane on" v-if="tab === 'cat'">
+            <div class="p02-cat-summary">
+              <span>商品 <b>{{ detail.coverage.products }}</b></span>
+              <span>分类 <b>{{ detail.coverage.categories }}</b></span>
+              <span>标准品类覆盖 <b>{{ detail.coverage.coverage_pct }}%</b></span>
+              <span>未映射商品 <b>{{ detail.coverage.unmapped_products }}</b></span>
+            </div>
+            <table class="mini-table">
+              <thead><tr><th>网站原始分类</th><th class="num">已入库商品</th><th>占比</th><th class="num">均价</th><th>标准品类映射</th><th>操作</th></tr></thead>
+              <tbody>
+                <tr v-for="c in catRows" :key="c.name">
+                  <td>{{ c.name }}</td>
+                  <td class="num">{{ c.products }}</td>
+                  <td style="min-width:110px">
+                    <div class="bar-row"><div class="bar" :style="{ width: Math.min(100, c.share) + '%' }"></div><span class="pct">{{ c.share }}%</span></div>
+                  </td>
+                  <td class="num">{{ c.price_avg === null ? '暂无数据' : fmtPrice(c.price_avg) }}</td>
+                  <td>
+                    <span v-if="c.mapped_name" class="tag pos">{{ c.mapped_name }} ✓</span>
+                    <span v-else class="tag hollow">待映射</span>
+                  </td>
+                  <td>
+                    <el-button size="small" text type="primary" @click="gotoView('p03')">看商品</el-button>
+                    <el-button v-if="!c.mapped_name && c.category_id" size="small" text @click="openMap(c)">映射</el-button>
+                  </td>
+                </tr>
+                <tr v-if="!detail.categories.length"><td colspan="6" class="muted">暂无分类数据，请先采集该站点。</td></tr>
+                <tr v-if="detail.coverage.unmapped_products > 0">
+                  <td colspan="2"><b>未映射桶（合并显示）</b></td>
+                  <td colspan="3" class="muted">共 {{ detail.coverage.unmapped_products }} 个商品未归入标准品类，建议优先扩充同义词库后批量重跑映射。</td>
+                  <td><el-button size="small" text type="warning" @click="autoApprove">批量处理</el-button></td>
+                </tr>
+              </tbody>
+            </table>
+            <div class="note">映射来源：category_mappings（approved / auto_approved）。未通过审核的映射不计入覆盖率。当前仅展示商品数前 20 个分类，共 {{ detail.categories.length }} 个。</div>
+          </div>
+
+          <div class="tabpane on" v-if="tab === 'price'">
+            <bar-chart v-if="detail.price_bands && detail.price_bands.length" :items="detail.price_bands" :height="240"/>
+            <div class="p02-band" v-for="b in detail.price_bands" :key="b.key" style="margin-top:4px">
+              <span class="band-label">{{ b.label }}</span>
+              <div class="bar-row"><div class="bar" :style="{ width: Math.min(100, b.share) + '%' }"></div><span class="pct">{{ b.count }} · {{ b.share }}%</span></div>
+            </div>
+            <div v-if="!detail.price_bands.length" class="muted">暂无已标价商品。</div>
+            <div class="note">价格带按已入库商品价格分桶，共 {{ detail.priced_products }} 个已标价商品。</div>
+            <el-button size="small" type="primary" text @click="gotoView('p03')">进入商品分析工作台（P03）→</el-button>
+          </div>
+
+          <div class="tabpane on" v-if="tab === 'ads'">
+            <div class="p02-mini-grid">
+              <div class="p02-mini"><div class="label">素材数</div><div class="v">{{ detail.ads.total }}</div></div>
+              <div class="p02-mini"><div class="label">活跃占比</div><div class="v">{{ detail.ads.active_pct === null ? '暂无数据' : detail.ads.active_pct + '%' }}</div></div>
+              <div class="p02-mini"><div class="label">投放地区</div><div class="v" style="font-size:15px">{{ detail.ads.countries.length ? detail.ads.countries.join(' · ') : '暂无数据' }}</div></div>
+              <div class="p02-mini"><div class="label">平均持久度</div><div class="v">{{ detail.ads.avg_persistence_days === null ? '暂无数据' : detail.ads.avg_persistence_days + ' 天' }}</div></div>
+            </div>
+            <el-button size="small" type="primary" text @click="gotoView('p04')">查看素材明细 →</el-button>
+          </div>
+
+          <div class="tabpane on" v-if="tab === 'crawl'">
     <div class="panel">
       <div style="display:flex;align-items:center;justify-content:space-between">
         <h3 style="margin:0">数据源连接器（Phase 5–8 · 平台独立采集频率）</h3>
@@ -355,6 +1443,48 @@ const P02 = {
         Amazon / eBay / Walmart 可点「配置」录入凭证与开关，保存后立即热加载。
       </div>
     </div>
+          </div>
+        </template>
+        <div v-else class="muted" style="padding:24px 4px">请选择左侧竞品查看详情，或先采集该站点。</div>
+      </div>
+    </div>
+
+    <el-dialog v-model="addVisible" title="添加竞品" width="460px">
+      <el-form label-width="70px">
+        <el-form-item label="名称"><el-input v-model="form.name" placeholder="xTool"/></el-form-item>
+        <el-form-item label="域名"><el-input v-model="form.domain" placeholder="xtool.com"/></el-form-item>
+        <el-form-item label="行业"><el-input v-model="form.industry" placeholder="激光雕刻机"/></el-form-item>
+      </el-form>
+      <div class="muted">添加后可点「自动发现」批量补充候选竞品；采集请用右侧详情的「采集全店」。</div>
+      <template #footer>
+        <el-button @click="addVisible = false">取消</el-button>
+        <el-button type="primary" @click="add">添加</el-button>
+      </template>
+    </el-dialog>
+
+    <el-dialog v-model="mapDialog.visible" title="分类映射" width="480px">
+      <div class="muted" style="margin-bottom:10px">
+        网站原始分类：<b>{{ mapDialog.category && mapDialog.category.name }}</b>
+        （{{ mapDialog.category && mapDialog.category.products }} 个商品）
+      </div>
+      <el-form label-width="90px">
+        <el-form-item label="行业">
+          <el-select v-model="mapDialog.industryId" placeholder="选择行业" style="width:100%" @change="loadIndCat">
+            <el-option v-for="i in mapDialog.industries" :key="i.id" :label="i.name" :value="i.id"/>
+          </el-select>
+        </el-form-item>
+        <el-form-item label="标准品类">
+          <el-select v-model="mapDialog.categoryId" placeholder="先选择行业" filterable style="width:100%">
+            <el-option v-for="c in mapDialog.categories" :key="c.id" :label="c.name" :value="c.id"/>
+          </el-select>
+        </el-form-item>
+      </el-form>
+      <div class="muted">创建的映射为 pending 状态，需在审核流程中批准后才计入覆盖率。</div>
+      <template #footer>
+        <el-button @click="mapDialog.visible = false">取消</el-button>
+        <el-button type="primary" :loading="mapDialog.saving" @click="saveMap">创建映射</el-button>
+      </template>
+    </el-dialog>
 
     <el-drawer v-model="qualityVisible" title="数据质量监控" size="60%">
       <div class="muted" style="margin-bottom:10px">
@@ -421,13 +1551,136 @@ const P03 = {
   setup() {
     const rows = ref([]);
     const loading = ref(false);
-    const competitors = ref([]);
-    const sel = ref(null);
-    const load = () => {
-      loading.value = true;
-      const qs = sel.value ? `?competitor_id=${sel.value}` : "";
-      api.get("/api/p03/products" + qs).then((d) => (rows.value = d)).finally(() => (loading.value = false));
+    const sites = ref([]);
+    const siteLoading = ref(false);
+    const selectedSiteId = ref(null);
+    const siteCatalog = ref(null);
+    const siteCatalogLoading = ref(false);
+    const detailTab = ref("categories");
+    const siteProducts = ref([]);
+    const siteProductsLoading = ref(false);
+    const siteCategory = ref("");
+    /* 顶部筛选：行业 / 市场 / 站点类型 / 采集状态 */
+    const fIndustry = ref("");
+    const fMarket = ref("");
+    const fPlatform = ref("");
+    const fStatus = ref("");
+    /* 跨站行情筛选 */
+    const mCategory = ref("");
+    const mPrice = ref("");
+    const mSort = ref("recent");
+    const industryOptions = computed(() => [...new Set(sites.value.map((s) => s.industry).filter(Boolean))]);
+    const marketOptions = computed(() => [...new Set(sites.value.map((s) => s.market_label).filter(Boolean))]);
+    const statusTag = (s) => ({ collected: "success", pending: "warning", unsupported: "info" }[s] || "info");
+    const filteredSites = computed(() => sites.value.filter((s) => {
+      if (fIndustry.value && s.industry !== fIndustry.value) return false;
+      if (fMarket.value && s.market_label !== fMarket.value) return false;
+      if (fPlatform.value && s.site_type !== fPlatform.value) return false;
+      if (fStatus.value && s.status_label !== fStatus.value) return false;
+      return true;
+    }));
+    const kpi = computed(() => {
+      const list = filteredSites.value;
+      const collected = list.filter((s) => s.status === "collected").length;
+      return {
+        sites: list.length,
+        categories: list.reduce((n, s) => n + (s.categories || 0), 0),
+        products: list.reduce((n, s) => n + (s.products || 0), 0),
+        collected,
+        coverage: list.length ? Math.round((collected / list.length) * 1000) / 10 : 0,
+      };
+    });
+    const resetFilters = () => {
+      fIndustry.value = "";
+      fMarket.value = "";
+      fPlatform.value = "";
+      fStatus.value = "";
     };
+    const gotoCompetitors = () => window.dispatchEvent(new CustomEvent("goto-view", { detail: { view: "p02" } }));
+    const loadAllProducts = () => {
+      loading.value = true;
+      api.get("/api/p03/products")
+        .then((d) => (rows.value = d || []))
+        .catch(() => ElMessage.error("商品列表加载失败"))
+        .finally(() => (loading.value = false));
+    };
+    const selectSite = async (row) => {
+      selectedSiteId.value = row.id;
+      siteCatalogLoading.value = true;
+      siteProductsLoading.value = true;
+      siteCategory.value = "";
+      try {
+        const [cat, prods] = await Promise.all([
+          api.get(`/api/p03/sites/${row.id}/catalog`),
+          api.get(`/api/p03/products?competitor_id=${row.id}`),
+        ]);
+        siteCatalog.value = cat;
+        siteProducts.value = prods || [];
+      } catch { ElMessage.error("站点目录加载失败"); }
+      finally { siteCatalogLoading.value = false; siteProductsLoading.value = false; }
+    };
+    const loadSites = () => {
+      siteLoading.value = true;
+      return api.get("/api/p03/sites")
+        .then((d) => {
+          sites.value = d.items || [];
+          if (!selectedSiteId.value) {
+            const first = sites.value.find((s) => s.status === "collected") || sites.value[0];
+            if (first) selectSite(first);
+          }
+        })
+        .catch(() => ElMessage.error("网站状态加载失败"))
+        .finally(() => (siteLoading.value = false));
+    };
+    const inCategory = (p, name) => {
+      if (!name) return true;
+      if ((p.product_type || "").trim() === name) return true;
+      try {
+        const list = JSON.parse(p.crawl_collections || "[]");
+        return Array.isArray(list) && list.includes(name);
+      } catch { return false; }
+    };
+    const siteFilteredProducts = computed(() =>
+      siteCategory.value ? siteProducts.value.filter((p) => inCategory(p, siteCategory.value)) : siteProducts.value);
+    const siteShownProducts = computed(() => siteFilteredProducts.value.slice(0, 200));
+    const focusCategory = (c) => { siteCategory.value = c.name; detailTab.value = "products"; };
+    const qualityRows = computed(() => {
+      const q = siteCatalog.value && siteCatalog.value.quality;
+      if (!q) return [];
+      return [
+        { name: "标题完整率", value: q.title_pct },
+        { name: "价格完整率", value: q.price_pct },
+        { name: "分类覆盖率", value: q.category_pct },
+        { name: "评论覆盖率", value: q.review_pct },
+        { name: "变体覆盖率", value: q.variant_pct },
+      ];
+    });
+    const allCategories = computed(() =>
+      [...new Set(rows.value.map((p) => (p.product_type || "").trim()).filter(Boolean))].sort());
+    const marketRows = computed(() => {
+      let list = rows.value;
+      if (mCategory.value) list = list.filter((p) => (p.product_type || "").trim() === mCategory.value);
+      if (mPrice.value) {
+        const [lo, hi] = mPrice.value.split("-").map(Number);
+        list = list.filter((p) => p.price >= lo && p.price < hi);
+      }
+      const sorted = list.slice();
+      if (mSort.value === "price_asc") sorted.sort((a, b) => a.price - b.price);
+      else if (mSort.value === "reviews") sorted.sort((a, b) => (b.reviews_count || 0) - (a.reviews_count || 0));
+      else sorted.sort((a, b) => String(b.last_seen || "").localeCompare(String(a.last_seen || "")));
+      return sorted;
+    });
+    const marketShown = computed(() => marketRows.value.slice(0, 200));
+    const curSymbol = (market) => (String(market || "").indexOf("美国") === 0 ? "$" : "£");
+    const money = (v, market) => (v == null || Number(v) <= 0 ? "暂无数据" : curSymbol(market) + Number(v).toFixed(2));
+    const moneyByCode = (v, code) => {
+      if (v == null || Number(v) <= 0) return "暂无数据";
+      const sym = { GBP: "£", EUR: "€", CNY: "¥" }[String(code || "").toUpperCase()] || "$";
+      return sym + Number(v).toFixed(2);
+    };
+    const fmt = (iso) => (iso ? String(iso).replace("T", " ").slice(0, 16) : "暂无数据");
+
+    /* 跨平台关联 */
     const xp = ref([]);
     const xpLoading = ref(false);
     const xpVisible = ref(false);
@@ -442,20 +1695,335 @@ const P03 = {
       } catch { ElMessage.error("跨平台关联加载失败"); }
       finally { xpLoading.value = false; }
     };
-    onMounted(() => { api.get("/api/competitors").then((d) => (competitors.value = d)); load(); });
-    watch(sel, load);
-    return { rows, loading, competitors, sel, xp, xpLoading, xpVisible, xpMeta, loadCrossPlatform };
+    /* 商品详情抽屉：价格走势 / 变体 / 广告 / 评论画像与评价正文 */
+    const detailVisible = ref(false);
+    const detailLoading = ref(false);
+    const detail = ref(null);
+    const current = ref(null);
+    const reviews = ref([]);
+    const reviewTotal = ref(0);
+    const reviewLoading = ref(false);
+    const openDetail = async (row) => {
+      detailVisible.value = true;
+      detailLoading.value = true;
+      detail.value = null;
+      current.value = row;
+      reviews.value = [];
+      reviewTotal.value = 0;
+      try {
+        const d = await api.get(`/api/products/${row.id}?review_items_limit=10`);
+        detail.value = d;
+        reviews.value = (d.reviews && d.reviews.items) || [];
+        reviewTotal.value = (d.reviews && d.reviews.total) || 0;
+      } catch { ElMessage.error("商品详情加载失败"); }
+      finally { detailLoading.value = false; }
+    };
+    const moreReviews = async () => {
+      if (!detail.value || reviewLoading.value) return;
+      reviewLoading.value = true;
+      try {
+        const pid = detail.value.product.id;
+        const d = await api.get(`/api/products/${pid}/reviews?limit=50&offset=${reviews.value.length}`);
+        reviews.value = reviews.value.concat(d.items || []);
+        reviewTotal.value = d.total || reviewTotal.value;
+      } catch { ElMessage.error("评价加载失败"); }
+      finally { reviewLoading.value = false; }
+    };
+    const sentimentTag = (s) => ({ positive: "success", negative: "danger", neutral: "info" }[s] || "info");
+    onMounted(() => { loadSites(); loadAllProducts(); });
+    return {
+      rows, loading, sites, siteLoading, selectedSiteId, siteCatalog, siteCatalogLoading, detailTab,
+      siteProducts, siteProductsLoading, siteCategory, siteFilteredProducts, siteShownProducts,
+      fIndustry, fMarket, fPlatform, fStatus, industryOptions, marketOptions, statusTag,
+      filteredSites, kpi, resetFilters, gotoCompetitors, loadSites, loadAllProducts, selectSite,
+      focusCategory, qualityRows, allCategories, marketRows, marketShown, mCategory, mPrice, mSort,
+      money, moneyByCode, fmt,
+      xp, xpLoading, xpVisible, xpMeta, loadCrossPlatform,
+      detailVisible, detailLoading, detail, current, reviews, reviewTotal, reviewLoading,
+      openDetail, moreReviews, sentimentTag,
+    };
   },
   template: `
   <div>
-    <h2 class="page-title">商品</h2>
-    <div style="margin-bottom:12px">
-      <el-select v-model="sel" clearable placeholder="全部竞品" style="width:200px">
-        <el-option v-for="c in competitors" :key="c.id" :label="c.name" :value="c.id"/>
-      </el-select>
-      <el-button style="margin-left:10px" @click="load">刷新</el-button>
-      <el-button type="primary" plain style="margin-left:10px" @click="loadCrossPlatform">跨平台关联</el-button>
+    <div class="p03-head">
+      <div>
+        <h2 class="page-title">商品分析工作台</h2>
+        <div class="page-sub">从行业与市场出发，按「站点 → 分类 → 商品」逐层收敛；未获取字段统一显示「暂无数据」，不用 0 代替。</div>
+      </div>
+      <el-button type="primary" @click="gotoCompetitors">＋ 新建分析任务</el-button>
     </div>
+
+    <div class="panel p03-filter-bar">
+      <div class="p03-filter">
+        <label>行业 / 品类</label>
+        <el-select v-model="fIndustry" clearable placeholder="全部行业" size="small">
+          <el-option v-for="x in industryOptions" :key="x" :label="x" :value="x"/>
+        </el-select>
+      </div>
+      <div class="p03-filter">
+        <label>目标市场</label>
+        <el-select v-model="fMarket" clearable placeholder="全部市场" size="small">
+          <el-option v-for="x in marketOptions" :key="x" :label="x" :value="x"/>
+        </el-select>
+      </div>
+      <div class="p03-filter">
+        <label>站点类型</label>
+        <el-select v-model="fPlatform" clearable placeholder="全部类型" size="small">
+          <el-option label="Shopify 独立站" value="Shopify 独立站"/>
+          <el-option label="非 Shopify" value="非 Shopify"/>
+        </el-select>
+      </div>
+      <div class="p03-filter">
+        <label>采集状态</label>
+        <el-select v-model="fStatus" clearable placeholder="全部状态" size="small">
+          <el-option label="已采集" value="已采集"/>
+          <el-option label="未采集" value="未采集"/>
+          <el-option label="非 Shopify" value="非 Shopify"/>
+        </el-select>
+      </div>
+      <el-button size="small" plain @click="resetFilters">重置筛选</el-button>
+    </div>
+
+    <div class="stat-grid p03-kpi">
+      <div class="stat-card"><div class="label">匹配站点</div><div class="num">{{ kpi.sites }}</div><div class="sub">共 {{ sites.length }} 个站点</div></div>
+      <div class="stat-card"><div class="label">已识别分类</div><div class="num">{{ kpi.categories }}</div><div class="sub">已采集站点的分类合计</div></div>
+      <div class="stat-card"><div class="label">已入库商品</div><div class="num">{{ kpi.products }}</div><div class="sub">active 商品</div></div>
+      <div class="stat-card"><div class="label">采集覆盖率</div><div class="num">{{ kpi.coverage }}%</div><div class="sub">{{ kpi.collected }} / {{ kpi.sites }} 已采集</div></div>
+    </div>
+
+    <div class="panel">
+      <div class="sec-head">
+        <h3>① 匹配站点</h3>
+        <span class="muted">按筛选条件收敛；点「查看分类」进入下方站点分类结构</span>
+      </div>
+      <el-table :data="filteredSites" v-loading="siteLoading" size="small" max-height="320" highlight-current-row @row-click="selectSite">
+        <el-table-column label="站点" min-width="200">
+          <template #default="scope">
+            <div>{{ scope.row.domain }}</div>
+            <div class="muted" style="font-size:11px">{{ scope.row.industry || '未标注行业' }}</div>
+          </template>
+        </el-table-column>
+        <el-table-column label="国家 / 市场" width="120">
+          <template #default="scope">{{ scope.row.market_label }}</template>
+        </el-table-column>
+        <el-table-column label="平台识别" width="120">
+          <template #default="scope">
+            <el-tag size="small" effect="plain" :type="scope.row.is_shopify ? 'success' : 'info'">{{ scope.row.platform_label }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="公开商品规模" width="110">
+          <template #default="scope"><span class="muted">暂无数据</span></template>
+        </el-table-column>
+        <el-table-column prop="products" label="已采集商品" width="100"/>
+        <el-table-column label="分类数" width="110">
+          <template #default="scope">
+            <span>{{ scope.row.categories }}</span>
+            <span class="muted" style="font-size:11px"> {{ scope.row.category_source === 'collections' ? '分类目录' : scope.row.category_source === 'product_type' ? '商品类型' : '' }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="采集状态" width="100">
+          <template #default="scope">
+            <el-tag size="small" :type="statusTag(scope.row.status)">{{ scope.row.status_label }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="操作" width="100">
+          <template #default="scope">
+            <el-button text type="primary" size="small" @click.stop="selectSite(scope.row)">查看分类 →</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+    </div>
+
+    <div class="p03-split">
+      <div class="panel p03-sites">
+        <div class="sec-head"><h3>② 站点列表</h3><span class="muted">{{ filteredSites.length }} 个</span></div>
+        <div v-if="!filteredSites.length" class="empty-note">没有符合筛选的站点，请重置筛选。</div>
+        <div v-for="s in filteredSites" :key="s.id" class="site-row" :class="{ on: s.id === selectedSiteId }" @click="selectSite(s)">
+          <div class="site-row-main"><b>{{ s.domain }}</b><span class="muted">{{ s.market_label }}</span></div>
+          <div class="site-row-meta">
+            <el-tag size="small" :type="statusTag(s.status)">{{ s.status_label }}</el-tag>
+            <span class="muted">{{ s.products }} 商品 · {{ s.categories }} 分类</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel p03-detail" v-loading="siteCatalogLoading">
+        <div class="sec-head">
+          <h3>③ 网站分类结构</h3>
+          <span class="muted">{{ siteCatalog ? siteCatalog.site.domain : '未选择站点' }}</span>
+          <el-tag v-if="siteCatalog" size="small" effect="plain">{{ siteCatalog.category_source_label }}</el-tag>
+        </div>
+        <div v-if="!siteCatalog" class="empty-note">选择左侧站点查看分类结构。</div>
+        <template v-else>
+          <div class="p03-site-meta">
+            <span>商品 <b>{{ siteCatalog.site.products }}</b></span>
+            <span>分类 <b>{{ siteCatalog.site.categories }}</b></span>
+            <span>覆盖 <b>{{ siteCatalog.site.category_coverage }}%</b></span>
+            <span>未分类 <b>{{ siteCatalog.site.untyped }}</b></span>
+            <span>最近采集 <b>{{ fmt(siteCatalog.site.last_crawl_at) }}</b></span>
+          </div>
+          <div v-if="siteCatalog.categories.length" class="cat-grid">
+            <div v-for="c in siteCatalog.categories.slice(0, 8)" :key="c.name" class="cat-card" @click="focusCategory(c)">
+              <div class="cat-name">{{ c.name }}</div>
+              <div class="cat-num">{{ c.products }}<small> 商品</small></div>
+              <div class="cat-bar"><i :style="{ width: Math.min(100, c.share) + '%' }"></i></div>
+              <div class="cat-meta">{{ c.share }}% · 均价 {{ money(c.price_avg, siteCatalog.site.market_label) }}</div>
+            </div>
+          </div>
+          <el-tabs v-model="detailTab">
+            <el-tab-pane :label="'分类明细 · ' + siteCatalog.categories.length" name="categories">
+              <div class="muted" style="margin-bottom:6px">{{ siteCatalog.category_source_label }} · 已入库商品数按商品分类目录回填统计，目录商品数取站点分类元数据；价格仅统计已入库商品，点击行可筛选商品</div>
+              <el-empty v-if="!siteCatalog.categories.length" description="该站没有分类数据：可能未采集，或商品缺少分类信息"/>
+              <el-table v-else :data="siteCatalog.categories" size="small" max-height="420" highlight-current-row @row-click="focusCategory">
+                <el-table-column prop="name" label="网站原始分类" min-width="210"/>
+                <el-table-column label="已入库商品" width="110" sortable>
+                  <template #default="scope">{{ scope.row.matched_products }}</template>
+                </el-table-column>
+                <el-table-column label="目录商品数" width="110">
+                  <template #default="scope">
+                    <span v-if="scope.row.count_source === 'catalog'">{{ scope.row.products }}</span>
+                    <span v-else class="muted">暂无数据</span>
+                  </template>
+                </el-table-column>
+                <el-table-column label="占比" width="150">
+                  <template #default="scope">
+                    <el-progress :percentage="Math.min(100, scope.row.share)" :stroke-width="8" :show-text="false" color="#ccff00"/>
+                    <span class="muted" style="font-size:11px">{{ scope.row.share }}%</span>
+                  </template>
+                </el-table-column>
+                <el-table-column label="均价" width="120">
+                  <template #default="scope">{{ money(scope.row.price_avg, siteCatalog.site.market_label) }}</template>
+                </el-table-column>
+                <el-table-column label="价格带" min-width="170">
+                  <template #default="scope">
+                    <span v-if="scope.row.price_min != null">{{ money(scope.row.price_min, siteCatalog.site.market_label) }} – {{ money(scope.row.price_max, siteCatalog.site.market_label) }}</span>
+                    <span v-else class="muted">暂无数据</span>
+                  </template>
+                </el-table-column>
+                <el-table-column label="操作" width="90">
+                  <template #default="scope">
+                    <el-button text type="primary" size="small" @click.stop="focusCategory(scope.row)">看商品</el-button>
+                  </template>
+                </el-table-column>
+              </el-table>
+            </el-tab-pane>
+            <el-tab-pane :label="'商品列表 · ' + siteFilteredProducts.length" name="products">
+              <div class="p03-inline-filters">
+                <el-select v-model="siteCategory" clearable placeholder="全部分类" size="small" style="width:220px">
+                  <el-option v-for="c in siteCatalog.categories" :key="c.name" :label="c.name" :value="c.name"/>
+                </el-select>
+                <span class="muted">共 {{ siteFilteredProducts.length }} 个，表格最多显示 200 条</span>
+              </div>
+              <el-table :data="siteShownProducts" v-loading="siteProductsLoading" size="small" max-height="420">
+                <el-table-column prop="title" label="商品" min-width="220"/>
+                <el-table-column label="分类" width="150">
+                  <template #default="scope">{{ scope.row.product_type || '暂无数据' }}</template>
+                </el-table-column>
+                <el-table-column label="价格" width="100">
+                  <template #default="scope">{{ moneyByCode(scope.row.price, scope.row.currency) }}</template>
+                </el-table-column>
+                <el-table-column prop="variant_count" label="变体" width="70"/>
+                <el-table-column label="评分" width="70">
+                  <template #default="scope">{{ scope.row.rating != null ? scope.row.rating : '暂无数据' }}</template>
+                </el-table-column>
+                <el-table-column prop="reviews_count" label="评论" width="70"/>
+                <el-table-column label="采集时间" width="140">
+                  <template #default="scope">{{ fmt(scope.row.last_seen) }}</template>
+                </el-table-column>
+                <el-table-column label="操作" width="80">
+                  <template #default="scope">
+                    <el-button text type="primary" size="small" @click.stop="openDetail(scope.row)">详情</el-button>
+                  </template>
+                </el-table-column>
+              </el-table>
+            </el-tab-pane>
+            <el-tab-pane label="采集质量" name="quality">
+              <div class="muted" style="margin-bottom:8px;font-size:12px">按该站 active 商品统计；「评论覆盖率」指有评论的商品占比。未采集时全部为空。</div>
+              <el-empty v-if="!qualityRows.length" description="该站未采集，暂无质量指标"/>
+              <el-table v-else :data="qualityRows" size="small">
+                <el-table-column prop="name" label="指标" width="160"/>
+                <el-table-column label="完整率" width="220">
+                  <template #default="scope">
+                    <el-progress :percentage="scope.row.value" :stroke-width="10" :color="scope.row.value >= 80 ? '#ccff00' : scope.row.value >= 50 ? '#e3b341' : '#ff2d78'"/>
+                  </template>
+                </el-table-column>
+                <el-table-column label="口径" min-width="200">
+                  <template #default="scope">
+                    <span class="muted">{{ scope.row.name === '评论覆盖率' ? '有评论商品 / 全部商品' : '字段非空商品 / 全部商品' }}</span>
+                  </template>
+                </el-table-column>
+              </el-table>
+              <div v-if="siteCatalog.quality.last_seen" class="muted" style="margin-top:8px;font-size:12px">最近一次商品更新时间：{{ fmt(siteCatalog.quality.last_seen) }}</div>
+            </el-tab-pane>
+          </el-tabs>
+        </template>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="sec-head">
+        <h3>④ 跨站商品行情</h3>
+        <span class="muted">全站商品合并视图 · {{ marketRows.length }} 条命中 / 共 {{ rows.length }} 条入库</span>
+      </div>
+      <div class="p03-inline-filters">
+        <el-select v-model="mCategory" clearable filterable placeholder="全部品类" size="small" style="width:200px">
+          <el-option v-for="c in allCategories" :key="c" :label="c" :value="c"/>
+        </el-select>
+        <el-select v-model="mPrice" clearable placeholder="全部价格" size="small" style="width:150px">
+          <el-option label="0 – 50" value="0-50"/>
+          <el-option label="50 – 150" value="50-150"/>
+          <el-option label="150 – 500" value="150-500"/>
+          <el-option label="500 以上" value="500-999999"/>
+        </el-select>
+        <el-select v-model="mSort" size="small" style="width:160px">
+          <el-option label="最近采集优先" value="recent"/>
+          <el-option label="价格从低到高" value="price_asc"/>
+          <el-option label="评论数优先" value="reviews"/>
+        </el-select>
+        <el-button size="small" plain @click="loadCrossPlatform">跨平台关联</el-button>
+      </div>
+      <el-table :data="marketShown" v-loading="loading" size="small" max-height="520">
+        <el-table-column prop="title" label="商品" min-width="240"/>
+        <el-table-column label="来源站点" width="170">
+          <template #default="scope">{{ scope.row.domain || scope.row.competitor || '暂无数据' }}</template>
+        </el-table-column>
+        <el-table-column label="分类" width="150">
+          <template #default="scope">{{ scope.row.product_type || '暂无数据' }}</template>
+        </el-table-column>
+        <el-table-column label="价格" width="110">
+          <template #default="scope">
+            <span>{{ moneyByCode(scope.row.price, scope.row.currency) }}</span>
+            <span v-if="scope.row.discount_pct" style="color:#3fb950;margin-left:4px">-{{ scope.row.discount_pct }}%</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="销量" width="100">
+          <template #default="scope"><span class="muted">暂无数据</span></template>
+        </el-table-column>
+        <el-table-column label="评分" width="70">
+          <template #default="scope">{{ scope.row.rating != null ? scope.row.rating : '暂无数据' }}</template>
+        </el-table-column>
+        <el-table-column prop="reviews_count" label="评论数" width="80"/>
+        <el-table-column prop="variant_count" label="变体数" width="80"/>
+        <el-table-column label="采集时间" width="140">
+          <template #default="scope">{{ fmt(scope.row.last_seen) }}</template>
+        </el-table-column>
+        <el-table-column label="操作" width="80">
+          <template #default="scope">
+            <el-button size="small" type="primary" text @click="openDetail(scope.row)">详情</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+      <div v-if="marketRows.length > marketShown.length" class="muted" style="margin-top:8px;font-size:12px">
+        共 {{ marketRows.length }} 条，仅显示前 200 条；可用上方筛选缩小范围。
+      </div>
+    </div>
+
+    <div class="data-note">
+      数据口径：Shopify 站点经 products.json 全店采集，分类取站点 collections 并回填商品归属；
+      非 Shopify 站点经「首页分类页 / 站点地图 + JSON-LD」采集，单轮默认上限 200 个商品，可在采集时调整商品上限。
+      「公开商品规模」「销量」平台不公开，统一显示暂无数据；标准品类映射尚未建立，分类列展示站点原始分类名。
+    </div>
+
     <el-drawer v-model="xpVisible" title="跨平台同款商品" size="65%">
       <div class="muted" style="margin-bottom:10px">
         已关联 {{ xpMeta.count }} 组 / {{ xpMeta.products_linked }} 个商品；按标题归一化确定性关联。
@@ -464,33 +2032,93 @@ const P03 = {
       <el-table v-else :data="xp" v-loading="xpLoading" size="small">
         <el-table-column prop="title" label="商品" min-width="220"/>
         <el-table-column prop="platform_count" label="平台数" width="80"/>
-        <el-table-column label="平台" width="170"><template #default="{row}">
-          <el-tag v-for="p in row.platforms" :key="p" size="small" style="margin:2px">{{ p }}</el-tag>
-        </template></el-table-column>
-        <el-table-column label="平台价格（中位）" min-width="220"><template #default="{row}">
-          <el-tag v-for="(v, k) in row.price_by_platform" :key="k" size="small" effect="plain" style="margin:2px">
-            {{ k }} \${{ v.median != null ? v.median : '-' }}
-          </el-tag>
-        </template></el-table-column>
-        <el-table-column prop="price_spread_pct" label="价差" width="90"><template #default="{row}">
-          <span :style="{ color: row.price_spread_pct > 20 ? '#f85149' : '#8b97a8' }">
-            {{ row.price_spread_pct != null ? row.price_spread_pct + '%' : '-' }}
-          </span>
-        </template></el-table-column>
+        <el-table-column label="平台" width="170">
+          <template #default="scope">
+            <el-tag v-for="p in scope.row.platforms" :key="p" size="small" style="margin:2px">{{ p }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="平台价格（中位）" min-width="220">
+          <template #default="scope">
+            <el-tag v-for="(v, k) in scope.row.price_by_platform" :key="k" size="small" effect="plain" style="margin:2px">
+              {{ k }} {{ moneyByCode(v.median, k) }}
+            </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column prop="price_spread_pct" label="价差" width="90">
+          <template #default="scope">
+            <span :style="{ color: scope.row.price_spread_pct > 20 ? '#f85149' : '#8b97a8' }">
+              {{ scope.row.price_spread_pct != null ? scope.row.price_spread_pct + '%' : '-' }}
+            </span>
+          </template>
+        </el-table-column>
       </el-table>
     </el-drawer>
-    <el-table :data="rows" v-loading="loading" size="small">
-      <el-table-column prop="competitor" label="品牌" width="110"/>
-      <el-table-column prop="title" label="产品" min-width="220"/>
-      <el-table-column prop="price" label="价格" width="90"><template #default="{row}"><span>\${{ row.price }}</span><span v-if="row.discount_pct" style="color:#3fb950;margin-left:4px">-{{ row.discount_pct }}%</span></template></el-table-column>
-      <el-table-column prop="variant_count" label="变体/套餐" width="90"/>
-      <el-table-column label="套餐阶梯" min-width="180"><template #default="{row}">
-        <el-tag v-for="v in (row.bundle_ladder||[]).slice(0,3)" :key="v.title" size="small" effect="plain" style="margin:2px">{{ v.title }} \${{ v.price }}</el-tag>
-      </template></el-table-column>
-      <el-table-column prop="rating" label="评分" width="70"/>
-      <el-table-column prop="reviews_count" label="评论" width="70"/>
-      <el-table-column prop="ads_count" label="广告" width="70"/>
-    </el-table>
+
+    <el-drawer v-model="detailVisible" title="商品详情 · 销量 / 评价 / 价格" size="62%">
+      <div v-loading="detailLoading">
+        <template v-if="detail">
+          <el-descriptions :column="3" border size="small">
+            <el-descriptions-item label="商品" :span="2">{{ detail.product.title }}</el-descriptions-item>
+            <el-descriptions-item label="品牌">{{ detail.competitor || '暂无数据' }}</el-descriptions-item>
+            <el-descriptions-item label="售价">{{ moneyByCode(detail.product.price, detail.product.currency) }}</el-descriptions-item>
+            <el-descriptions-item label="原价">{{ detail.product.compare_at_price != null ? moneyByCode(detail.product.compare_at_price, detail.product.currency) : '暂无数据' }}</el-descriptions-item>
+            <el-descriptions-item label="折扣"><span v-if="detail.discount">-{{ detail.discount }}%</span><span v-else>暂无数据</span></el-descriptions-item>
+            <el-descriptions-item label="销量" :span="2">
+              <el-tag size="small" type="info">平台未公开</el-tag>
+              <span class="muted" style="margin-left:8px">Shopify products.json 不含成交数据；评论数与评论趋势可作活跃度代理</span>
+            </el-descriptions-item>
+            <el-descriptions-item label="广告">{{ detail.ad_count }} 条</el-descriptions-item>
+            <el-descriptions-item label="评分">{{ current && current.rating != null ? current.rating : '暂无数据' }}</el-descriptions-item>
+            <el-descriptions-item label="评论">{{ reviewTotal }} 条（已分析 {{ detail.reviews.analyzed_count }}）</el-descriptions-item>
+            <el-descriptions-item label="变体">{{ detail.variants.length }} 个</el-descriptions-item>
+            <el-descriptions-item label="商品页" :span="3">
+              <el-link :href="detail.product.url" target="_blank" type="primary">{{ detail.product.url }}</el-link>
+            </el-descriptions-item>
+          </el-descriptions>
+
+          <div class="json-caption" style="margin-top:14px">价格走势（{{ detail.price_history.length }} 个价格点）</div>
+          <el-table v-if="detail.price_history.length" :data="detail.price_history.slice(-10)" size="small" max-height="180">
+            <el-table-column label="时间" width="180">
+              <template #default="scope">{{ scope.row.at ? new Date(scope.row.at).toLocaleString() : '暂无数据' }}</template>
+            </el-table-column>
+            <el-table-column label="价格" width="120">
+              <template #default="scope">{{ moneyByCode(scope.row.price, detail.product.currency) }}</template>
+            </el-table-column>
+            <el-table-column label="原价" width="120">
+              <template #default="scope">{{ scope.row.compare_at != null ? moneyByCode(scope.row.compare_at, detail.product.currency) : '暂无数据' }}</template>
+            </el-table-column>
+          </el-table>
+          <div v-else class="muted">暂无价格快照（先做一次采集或价格同步）。</div>
+
+          <div class="json-caption" style="margin-top:14px">评论画像</div>
+          <div class="chips" style="margin-bottom:6px">
+            <el-tag size="small" type="success">正面 {{ detail.reviews.sentiment.positive || 0 }}</el-tag>
+            <el-tag size="small" type="info">中性 {{ detail.reviews.sentiment.neutral || 0 }}</el-tag>
+            <el-tag size="small" type="danger">负面 {{ detail.reviews.sentiment.negative || 0 }}</el-tag>
+          </div>
+          <div v-if="(detail.reviews.top_pain_points || []).length" style="margin-bottom:6px">
+            <span class="muted">主要痛点：</span>
+            <el-tag v-for="p in detail.reviews.top_pain_points" :key="p[0]" size="small" effect="plain" style="margin:2px">{{ p[0] }} ×{{ p[1] }}</el-tag>
+          </div>
+          <div v-else class="muted" style="margin-bottom:6px">暂无 VOC 痛点（评论尚未分析）。</div>
+
+          <div class="json-caption" style="margin-top:14px">评价（{{ reviews.length }}/{{ reviewTotal }}）</div>
+          <el-empty v-if="!reviews.length" description="暂无评价数据：可在竞品页用「全店+评论」采集，或用扩展收藏商品页。"/>
+          <div v-for="r in reviews" :key="r.id" style="border-bottom:1px dashed #2a3444;padding:8px 0">
+            <div style="display:flex;align-items:center;gap:8px">
+              <b>{{ r.author || '匿名' }}</b>
+              <el-rate :model-value="r.rating" disabled size="small"/>
+              <el-tag v-if="r.sentiment" size="small" :type="sentimentTag(r.sentiment)">{{ r.sentiment }}</el-tag>
+              <span class="muted">{{ r.review_date ? new Date(r.review_date).toLocaleDateString() : '' }}</span>
+            </div>
+            <div v-if="r.title" style="margin-top:2px">{{ r.title }}</div>
+            <div class="muted" style="margin-top:2px;white-space:pre-wrap">{{ r.content }}</div>
+            <div v-if="r.pain_point" class="muted" style="margin-top:2px">痛点：{{ r.pain_point }}</div>
+          </div>
+          <el-button v-if="reviews.length < reviewTotal" size="small" :loading="reviewLoading" style="margin-top:10px" @click="moreReviews">加载更多评价</el-button>
+        </template>
+      </div>
+    </el-drawer>
   </div>`,
 };
 
@@ -499,63 +2127,431 @@ const P04 = {
   setup() {
     const rows = ref([]);
     const loading = ref(false);
-    const load = () => { loading.value = true; api.get("/api/p04/ads").then((d) => (rows.value = d)).finally(() => (loading.value = false)); };
-    const doSnapshot = () => api.post("/api/ads/snapshot").then(() => { ElMessage.success("快照完成"); load(); });
+    const summary = ref({
+      total: 0, active: 0, active_pct: 0,
+      by_channel: [], by_country: [], by_format: [],
+      channel_options: [], competitor_options: [],
+    });
+    const filters = reactive({ competitor_id: null, channel: "", fmt: "", country: "", active_only: false });
+    const platforms = ref([]);
+    const fetchDialog = reactive({ visible: false, platform: "", label: "", query: "", country: "US", limit: 25, loading: false, result: null });
+
+    const load = async () => {
+      loading.value = true;
+      try {
+        const qs = new URLSearchParams();
+        if (filters.competitor_id) qs.set("competitor_id", filters.competitor_id);
+        if (filters.channel) qs.set("channel", filters.channel);
+        if (filters.fmt) qs.set("fmt", filters.fmt);
+        if (filters.country) qs.set("country", filters.country);
+        if (filters.active_only) qs.set("active_only", "true");
+        const [ads, sum] = await Promise.all([
+          api.get("/api/p04/ads" + (qs.toString() ? "?" + qs.toString() : "")),
+          api.get("/api/p04/ads/summary" + (qs.toString() ? "?" + qs.toString() : "")),
+        ]);
+        rows.value = ads;
+        summary.value = sum;
+      } finally {
+        loading.value = false;
+      }
+    };
+
+    const loadPlatforms = () => api.get("/api/ads/platforms").then((d) => (platforms.value = d)).catch(() => {});
+
+    const resetFilters = () => {
+      filters.competitor_id = null;
+      filters.channel = "";
+      filters.fmt = "";
+      filters.country = "";
+      filters.active_only = false;
+      load();
+    };
+
+    const openFetch = (p) => {
+      fetchDialog.visible = true;
+      fetchDialog.platform = p.platform;
+      fetchDialog.label = p.label;
+      fetchDialog.query = "";
+      fetchDialog.country = "US";
+      fetchDialog.limit = 25;
+      fetchDialog.loading = false;
+      fetchDialog.result = null;
+    };
+
+    const doFetch = async () => {
+      if (!fetchDialog.query.trim()) {
+        ElMessage.warning("请输入搜索关键词");
+        return;
+      }
+      fetchDialog.loading = true;
+      fetchDialog.result = null;
+      try {
+        const r = await api.post(`/api/ads/fetch/${fetchDialog.platform}`, {
+          query: fetchDialog.query,
+          country: fetchDialog.country,
+          limit: fetchDialog.limit,
+        });
+        fetchDialog.result = r;
+        if (r.error) {
+          ElMessage.error(r.error);
+        } else {
+          ElMessage.success(`${fetchDialog.label}：新增 ${r.imported || 0} 条（总 ${r.records || 0}）`);
+          fetchDialog.visible = false;
+          load();
+        }
+      } finally {
+        fetchDialog.loading = false;
+      }
+    };
+
+    const doSnapshot = () => api.post("/api/ads/snapshot").then((r) => { ElMessage.success(`快照完成：${r.snapshots} 条`); load(); });
     const importDir = () => api.post("/api/ads/import-dir").then((d) => { ElMessage.success(`导入 ${d.imported} 条`); load(); });
-    onMounted(load);
-    return { rows, loading, load, doSnapshot, importDir };
+
+    onMounted(() => { load(); loadPlatforms(); });
+    return { rows, loading, summary, filters, platforms, fetchDialog, load, resetFilters, loadPlatforms, openFetch, doFetch, doSnapshot, importDir };
   },
   template: `
   <div>
-    <h2 class="page-title">广告（Google Ads Transparency 快照）</h2>
-    <div style="margin-bottom:12px">
-      <el-button type="primary" @click="doSnapshot">写入快照</el-button>
-      <el-button @click="importDir">导入 data/ads 目录</el-button>
-      <el-button @click="load">刷新</el-button>
-      <span class="muted" style="margin-left:10px">持久度 = 活跃天数 + 素材数 + 快照数 + 价格变化（推断指标，非官方花费）</span>
+    <h2 class="page-title">多平台广告情报中心</h2>
+
+    <!-- KPI 看板 -->
+    <div class="stat-grid" v-if="summary.total">
+      <div class="stat-card"><div class="label">广告总数</div><div class="num">{{ summary.total }}</div></div>
+      <div class="stat-card"><div class="label">活跃广告</div><div class="num">{{ summary.active }}</div><div class="sub">占比 {{ summary.active_pct }}%</div></div>
+      <div class="stat-card" v-if="summary.by_channel.length"><div class="label">主力渠道</div><div class="num" style="font-size:18px">{{ summary.by_channel[0].label }}</div><div class="sub">{{ summary.by_channel[0].count }} 条</div></div>
+      <div class="stat-card" v-if="summary.by_country.length"><div class="label">主力地区</div><div class="num">{{ summary.by_country[0].code }}</div><div class="sub">{{ summary.by_country[0].count }} 条</div></div>
     </div>
-    <el-table :data="rows" v-loading="loading" size="small">
-      <el-table-column prop="advertiser" label="广告主" width="140"/>
-      <el-table-column prop="product_guess" label="产品" width="120"/>
-      <el-table-column prop="headline" label="标题" min-width="200"><template #default="{row}"><span class="muted">{{ row.headline }}</span></template></el-table-column>
-      <el-table-column prop="channel" label="渠道" width="90"/>
-      <el-table-column prop="format" label="格式" width="80"/>
-      <el-table-column prop="price" label="价格" width="80"><template #default="{row}">{{ row.price ? '$' + row.price : '-' }}</template></el-table-column>
-      <el-table-column prop="active_days" label="活跃天数" width="80"/>
-      <el-table-column label="热度" width="140"><template #default="{row}">
-        <el-progress :percentage="row.persistence_score" :show-text="true" :color="row.persistence_score >= 70 ? '#3fb950' : row.persistence_score >= 40 ? '#d29922' : '#8b97a8'"/>
-      </template></el-table-column>
-      <el-table-column prop="landing_page" label="落地页" min-width="180"><template #default="{row}"><el-link :href="row.landing_page" target="_blank" type="primary">{{ row.landing_page }}</el-link></template></el-table-column>
-    </el-table>
+    <div v-if="!summary.total" class="muted" style="padding:12px 4px">暂无广告数据，可通过下方采集面板从多平台拉取，或导入 data/ads 目录。</div>
+
+    <!-- 采集面板 -->
+    <div class="panel" style="margin-top:12px">
+      <h3 style="margin-top:0">多平台采集 <span class="muted" style="font-weight:400">· 无凭证平台会显示为未配置（诚实跳过）</span></h3>
+      <div style="display:flex;gap:10px;flex-wrap:wrap">
+        <div v-for="p in platforms" :key="p.platform" class="panel" style="margin:0;padding:10px 14px;min-width:220px;background:var(--surface-muted)">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+            <div><b>{{ p.label }}</b></div>
+            <el-tag v-if="p.configured" type="success" size="small">已配置</el-tag>
+            <el-tag v-else type="info" size="small" effect="plain">未配置</el-tag>
+          </div>
+          <div class="muted" style="font-size:11px;margin-bottom:8px">{{ p.hint || p.channel }}</div>
+          <el-button size="small" type="primary" :disabled="!p.configured" @click="openFetch(p)">采集</el-button>
+        </div>
+      </div>
+      <div style="margin-top:10px">
+        <el-button size="small" @click="doSnapshot">写入快照</el-button>
+        <el-button size="small" @click="importDir">导入 data/ads 目录</el-button>
+        <el-button size="small" @click="load; loadPlatforms">刷新</el-button>
+      </div>
+    </div>
+
+    <!-- 筛选器 -->
+    <div class="panel" style="margin-top:12px">
+      <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center">
+        <el-select v-model="filters.competitor_id" placeholder="全部竞品" clearable style="width:200px" @change="load">
+          <el-option v-for="c in summary.competitor_options" :key="c.id" :label="c.name + '（' + c.count + '）'" :value="c.id"/>
+        </el-select>
+        <el-select v-model="filters.channel" placeholder="全部渠道" clearable style="width:160px" @change="load">
+          <el-option v-for="c in summary.channel_options" :key="c.code" :label="c.label" :value="c.code"/>
+        </el-select>
+        <el-select v-model="filters.fmt" placeholder="全部格式" clearable style="width:140px" @change="load">
+          <el-option v-for="f in summary.by_format" :key="f.code" :label="f.label" :value="f.code"/>
+        </el-select>
+        <el-select v-model="filters.country" placeholder="全部地区" clearable style="width:120px" @change="load">
+          <el-option v-for="c in summary.country_options" :key="c" :label="c" :value="c"/>
+        </el-select>
+        <el-checkbox v-model="filters.active_only" @change="load">仅活跃</el-checkbox>
+        <el-button size="small" @click="resetFilters">清除筛选</el-button>
+      </div>
+    </div>
+
+    <!-- 渠道分布小条 -->
+    <div v-if="summary.by_channel.length > 1" class="panel" style="margin-top:12px">
+      <h3 style="margin-top:0">渠道分布</h3>
+      <div style="display:flex;gap:20px;flex-wrap:wrap">
+        <div v-for="b in summary.by_channel" :key="b.code" style="min-width:160px">
+          <div style="display:flex;justify-content:space-between"><span>{{ b.label }}</span><span>{{ b.count }}</span></div>
+          <el-progress :percentage="summary.total ? Math.round(b.count / summary.total * 100) : 0" :show-text="false" :stroke-width="8"/>
+        </div>
+      </div>
+    </div>
+
+    <!-- 表格 -->
+    <div class="panel" style="margin-top:12px">
+      <h3 style="margin-top:0">广告素材列表 <span class="muted">（{{ rows.length }} 条 · 按持久度排序）</span></h3>
+      <el-table :data="rows" v-loading="loading" size="small">
+        <el-table-column prop="advertiser_display" label="广告主" width="160">
+          <template #default="scope">
+            <div>{{ scope.row.advertiser_display }}</div>
+            <div v-if="scope.row.advertiser_display !== scope.row.domain" class="muted" style="font-size:11px">[domain] {{ scope.row.domain }}</div>
+          </template>
+        </el-table-column>
+        <el-table-column prop="product_display" label="产品 / 标题" min-width="200">
+          <template #default="scope">
+            <div>{{ scope.row.product_display || scope.row.headline || '(none)' }}</div>
+            <div v-if="scope.row.offer" class="muted" style="font-size:11px">🎁 {{ scope.row.offer }}</div>
+          </template>
+        </el-table-column>
+        <el-table-column label="渠道" width="110">
+          <template #default="scope">
+            <el-tag size="small" effect="plain">{{ scope.row.channel_label }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="格式" width="90">
+          <template #default="scope">
+            <el-tag size="small" effect="plain">{{ scope.row.format_label }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column prop="country" label="地区" width="80" />
+        <el-table-column label="活跃" width="85">
+          <template #default="scope">
+            <span>{{ scope.row.active_days || 0 }}天</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="热度" width="140">
+          <template #default="scope">
+            <el-progress :percentage="scope.row.persistence_score" :show-text="true" :stroke-width="6" style="width:120px"/>
+          </template>
+        </el-table-column>
+        <el-table-column prop="snapshots" label="快照" width="65" />
+        <el-table-column label="落地页" min-width="180">
+          <template #default="scope">
+            <el-link v-if="scope.row.landing_page" :href="scope.row.landing_page" target="_blank" type="primary" :title="scope.row.landing_page">
+              {{ scope.row.landing_page.length > 50 ? scope.row.landing_page.slice(0, 50) + '…' : scope.row.landing_page }}
+            </el-link>
+            <span v-else class="muted">-</span>
+          </template>
+        </el-table-column>
+      </el-table>
+    </div>
+
+    <!-- 采集对话框 -->
+    <el-dialog v-model="fetchDialog.visible" :title="'从 ' + fetchDialog.label + ' 采集'" width="480px" destroy-on-close>
+      <el-form :model="fetchDialog" label-width="80px" size="small">
+        <el-form-item label="关键词"><el-input v-model="fetchDialog.query" placeholder="激光雕刻机 / laser cutter / 美容仪" autofocus/></el-form-item>
+        <el-form-item label="国家"><el-input v-model="fetchDialog.country" placeholder="US / GB / DE" style="width:180px"/></el-form-item>
+        <el-form-item label="上限"><el-input-number v-model="fetchDialog.limit" :min="5" :max="100" :step="5"/></el-form-item>
+      </el-form>
+      <div v-if="fetchDialog.result" style="margin-top:8px;padding:8px 12px;background:var(--surface-muted);border-radius:6px">
+        <div v-if="fetchDialog.result.error" style="color:#d29922">{{ fetchDialog.result.error }}</div>
+        <div v-else>
+          渠道 {{ fetchDialog.result.channel }} · 新增 {{ fetchDialog.result.imported }} / 共 {{ fetchDialog.result.records }} · 来源 {{ fetchDialog.result.source }}
+        </div>
+        <div v-if="fetchDialog.result.hint" class="muted" style="font-size:11px;margin-top:4px">{{ fetchDialog.result.hint }}</div>
+      </div>
+      <template #footer>
+        <el-button @click="fetchDialog.visible = false">取消</el-button>
+        <el-button type="primary" :loading="fetchDialog.loading" @click="doFetch">开始采集</el-button>
+      </template>
+    </el-dialog>
   </div>`,
 };
 
 /* ---------- P05 VOC ---------- */
 const P05 = {
   setup() {
-    const data = ref({ sentiment: {}, topic_distribution: {}, top_pain_points: [], samples: [], buckets: {} });
+    const data = ref({
+      sentiment: {}, topic_distribution: {}, top_pain_points: [], samples: [], buckets: {},
+      samples_total: 0, facets: { sites: [], categories: [], products: [] }, scope: {},
+    });
     const loading = ref(false);
-    const load = () => { loading.value = true; api.get("/api/p05/voc").then((d) => (data.value = d)).finally(() => (loading.value = false)); };
+    const siteId = ref(qNum("p5_site"));
+    const category = ref(qGet("p5_cat"));
+    const productId = ref(qNum("p5_product"));
+    const facets = ref({ sites: [], categories: [], products: [] });
+    const sentimentBase = ref({});
+    const sentiments = ref(qList("p5_sent"));
+    const ratingBand = ref(qGet("p5_band"));
+    const keyword = ref(qGet("p5_q"));
+    const sort = ref(qGet("p5_sort", "review_date") || "review_date");
+    const order = ref(qGet("p5_order", "desc") || "desc");
+    const range = ref({ days: qNum("p5_days", 0), start: qGet("p5_start"), end: qGet("p5_end") });
+    const page = ref(qNum("p5_p", 1));
+    const size = ref(qNum("p5_size", 20));
+    const BANDS = [
+      { v: "none", label: "未评分（0 星）", min: 0, max: 0 },
+      { v: "low", label: "低分 1–2 星", min: 1, max: 2 },
+      { v: "mid", label: "中评 3 星", min: 3, max: 3 },
+      { v: "high", label: "好评 4–5 星", min: 4, max: 5 },
+    ];
+    const band = computed(() => BANDS.find((b) => b.v === ratingBand.value));
+    const SEV_COLOR = { critical: "#f85149", high: "#d29922", medium: "#4f8cff", low: "#8b97a8" };
+    const currentProduct = computed(() => (facets.value.products || []).find((p) => p.id === productId.value));
+    const scopeLabel = computed(() => {
+      const parts = [
+        data.value.scope?.site_label || "全部网站",
+        data.value.scope?.category_label || "全部分类",
+      ];
+      if (productId.value) parts.push(currentProduct.value?.title || "已选产品");
+      return parts.join(" / ");
+    });
+    const chips = computed(() => {
+      const out = [];
+      if (siteId.value) out.push({ key: "site", label: "网站：" + ((facets.value.sites || []).find((s) => s.id === siteId.value)?.name || siteId.value) });
+      if (category.value) out.push({ key: "cat", label: "分类：" + category.value });
+      if (productId.value) out.push({ key: "product", label: "产品：" + (currentProduct.value?.title || productId.value) });
+      if (sentiments.value.length) out.push({ key: "sent", label: "情感：" + sentiments.value.map((s) => SENT_CN[s] || s).join(" / ") });
+      if (band.value) out.push({ key: "band", label: "星级：" + band.value.label });
+      if (keyword.value.trim()) out.push({ key: "q", label: "关键词：" + keyword.value.trim() });
+      if (range.value.start || range.value.end) out.push({ key: "range", label: "日期：" + (range.value.start || "…") + " ~ " + (range.value.end || "今天") });
+      return out;
+    });
+    const buildParams = () => {
+      const params = new URLSearchParams();
+      if (siteId.value) params.set("competitor_id", siteId.value);
+      if (category.value) params.set("category", category.value);
+      if (productId.value) params.set("product_id", productId.value);
+      if (sentiments.value.length) params.set("sentiment", sentiments.value.join(","));
+      if (band.value) { params.set("min_rating", band.value.min); params.set("max_rating", band.value.max); }
+      if (keyword.value.trim()) params.set("q", keyword.value.trim());
+      if (range.value.start) params.set("start", range.value.start);
+      if (range.value.end) params.set("end", range.value.end);
+      params.set("sort", sort.value);
+      params.set("order", order.value);
+      params.set("limit", size.value);
+      params.set("offset", (page.value - 1) * size.value);
+      return params;
+    };
+    const syncUrl = () => qSet({
+      p5_site: siteId.value, p5_cat: category.value, p5_product: productId.value,
+      p5_sent: sentiments.value.join(","), p5_band: ratingBand.value, p5_q: keyword.value.trim(),
+      p5_sort: sort.value, p5_order: order.value, p5_days: range.value.days || "",
+      p5_start: range.value.start ? range.value.start : "", p5_end: range.value.end ? range.value.end : "",
+      p5_p: page.value > 1 ? page.value : "", p5_size: size.value !== 20 ? size.value : "",
+    });
+    const load = async () => {
+      loading.value = true;
+      try {
+        const d = await api.get("/api/p05/voc?" + buildParams().toString());
+        data.value = d;
+        sentimentBase.value = d.sentiment || {};
+        /* 情感筛选生效时，另取「不含情感条件」的情感分布，卡片不会互相归零 */
+        if (sentiments.value.length) {
+          const baseParams = buildParams();
+          baseParams.delete("sentiment");
+          api.get("/api/p05/voc?" + baseParams.toString())
+            .then((b) => (sentimentBase.value = b.sentiment || {}))
+            .catch(() => {});
+        }
+        facets.value = d.facets || { sites: [], categories: [], products: [] };
+        if (category.value && !(facets.value.categories || []).some((c) => c.name === category.value)) {
+          category.value = "";
+        }
+        if (productId.value && !(facets.value.products || []).some((p) => p.id === productId.value)) {
+          productId.value = null;
+        }
+      } finally {
+        loading.value = false;
+      }
+    };
+    /* 任一条件变化：回到第一页 → 同步 URL → 重新查询 */
+    const apply = () => { page.value = 1; syncUrl(); load(); };
+    const onSiteChange = () => { category.value = ""; productId.value = null; apply(); };
+    const onCategoryChange = () => { productId.value = null; apply(); };
+    const onFilterChange = () => apply();
+    const toggleOrder = () => { order.value = order.value === "desc" ? "asc" : "desc"; apply(); };
+    const onSortChange = ({ prop, order: o }) => {
+      if (o) { sort.value = prop; order.value = o === "ascending" ? "asc" : "desc"; }
+      else { sort.value = "review_date"; order.value = "desc"; }
+      apply();
+    };
+    const toggleSentiment = (s) => {
+      const i = sentiments.value.indexOf(s);
+      if (i >= 0) sentiments.value.splice(i, 1); else sentiments.value.push(s);
+      apply();
+    };
+    const removeChip = (key) => {
+      if (key === "site") { siteId.value = null; category.value = ""; productId.value = null; }
+      else if (key === "cat") { category.value = ""; productId.value = null; }
+      else if (key === "product") productId.value = null;
+      else if (key === "sent") sentiments.value = [];
+      else if (key === "band") ratingBand.value = "";
+      else if (key === "q") keyword.value = "";
+      else if (key === "range") range.value = { days: 0, start: "", end: "" };
+      apply();
+    };
+    const resetScope = () => {
+      siteId.value = null; category.value = ""; productId.value = null;
+      sentiments.value = []; ratingBand.value = ""; keyword.value = "";
+      range.value = { days: 0, start: "", end: "" };
+      sort.value = "review_date"; order.value = "desc";
+      apply();
+    };
+    const setPage = (v) => { page.value = v; syncUrl(); load(); };
+    const setSize = (v) => { size.value = v; page.value = 1; syncUrl(); load(); };
+    const detailDrawer = ref(true);
+    const painBars = computed(() => {
+      const pts = data.value.top_pain_points || [];
+      const max = Math.max(1, ...pts.map((p) => p.count || 0));
+      return pts.slice(0, 15).map((p) => ({
+        pain: p.pain || "—",
+        count: p.count || 0,
+        pct: Math.round(((p.count || 0) / max) * 100),
+      }));
+    });
+    const detailDrawerTitle = computed(
+      () => `评论明细（${data.value.samples_total || 0} 条 · 当前第 ${page.value} 页）`,
+    );
     const analyze = async () => {
       const r = await api.post("/api/reviews/analyze");
       ElMessage.success(`已分类 ${r.classified} 条待分析评论`);
       load();
     };
     onMounted(load);
-    return { data, loading, load, analyze };
+    return {
+      data, loading, load, analyze, siteId, category, productId, facets, scopeLabel, sentimentBase,
+      onSiteChange, onCategoryChange, resetScope, BANDS, band, ratingBand, keyword,
+      sentiments, toggleSentiment, chips, removeChip, apply, onFilterChange, sort, order,
+      toggleOrder, onSortChange, range, page, size, setPage, setSize, SENT_CN, SEV_COLOR,
+      detailDrawer, painBars, detailDrawerTitle,
+    };
   },
   template: `
-  <div>
+  <div class="p05-page">
     <h2 class="page-title">VOC 评论分析</h2>
-    <div style="margin-bottom:12px">
+    <div style="margin-bottom:12px;display:flex;flex-wrap:wrap;align-items:center;gap:8px">
       <el-button type="primary" @click="analyze">AI 分类待分析评论</el-button>
       <el-button @click="load">刷新</el-button>
+      <el-button type="primary" plain @click="detailDrawer = true">评论明细（{{ data.samples_total || 0 }}）</el-button>
+      <span class="muted">汇总与右侧明细同口径 · 点击情感卡片下钻</span>
+    </div>
+    <div class="panel">
+      <h3>筛选条件（网站 → 分类 → 产品 + 情感/星级/日期/关键词）</h3>
+      <div class="filter-bar">
+        <el-select v-model="siteId" placeholder="全部网站" clearable style="width:200px" @change="onSiteChange">
+          <el-option v-for="s in facets.sites" :key="s.id" :label="s.name + '（' + s.reviews + '）'" :value="s.id"/>
+        </el-select>
+        <el-select v-model="category" placeholder="全部分类" clearable filterable style="width:210px" :disabled="!facets.categories.length" @change="onCategoryChange">
+          <el-option v-for="c in facets.categories" :key="c.name" :label="c.name + '（' + c.reviews + '）'" :value="c.name"/>
+        </el-select>
+        <el-select v-model="productId" placeholder="全部产品" clearable filterable style="width:240px" :disabled="!facets.products.length" @change="apply">
+          <el-option v-for="p in facets.products" :key="p.id" :label="(p.title || ('商品 #' + p.id)) + '（' + p.reviews + '）'" :value="p.id"/>
+        </el-select>
+        <range-picker v-model="range" @update:model-value="onFilterChange"/>
+        <el-select v-model="ratingBand" placeholder="星级" clearable style="width:132px" @change="onFilterChange">
+          <el-option v-for="b in BANDS" :key="b.v" :label="b.label" :value="b.v"/>
+        </el-select>
+        <el-input v-model="keyword" placeholder="关键词：评论内容 / 标题" clearable style="width:200px" @change="onFilterChange" @keyup.enter="onFilterChange"/>
+        <el-select v-model="sort" style="width:120px" @change="onFilterChange">
+          <el-option label="按日期" value="review_date"/>
+          <el-option label="按评分" value="rating"/>
+          <el-option label="按严重度" value="severity"/>
+        </el-select>
+        <el-button size="small" @click="toggleOrder">{{ order === 'desc' ? '降序 ↓' : '升序 ↑' }}</el-button>
+      </div>
+      <filter-chips :items="chips" :total="data.samples_total" @remove="removeChip" @clear="resetScope"/>
+      <div class="muted" style="margin-top:6px;font-size:12px">当前范围：{{ scopeLabel }}</div>
     </div>
     <div class="stat-grid">
-      <div class="stat-card"><div class="label">正面</div><div class="num" style="color:#3fb950">{{ data.sentiment.positive || 0 }}</div></div>
-      <div class="stat-card"><div class="label">负面</div><div class="num" style="color:#f85149">{{ data.sentiment.negative || 0 }}</div></div>
-      <div class="stat-card"><div class="label">中性</div><div class="num">{{ data.sentiment.neutral || 0 }}</div></div>
-      <div class="stat-card"><div class="label">评论总数</div><div class="num">{{ data.total_reviews || 0 }}</div></div>
+      <div class="stat-card clickable" :class="{active: sentiments.includes('positive')}" @click="toggleSentiment('positive')">
+        <div class="label">正面</div><div class="num" style="color:#3fb950">{{ sentimentBase.positive || 0 }}</div>
+      </div>
+      <div class="stat-card clickable" :class="{active: sentiments.includes('negative')}" @click="toggleSentiment('negative')">
+        <div class="label">负面</div><div class="num" style="color:#f85149">{{ sentimentBase.negative || 0 }}</div>
+      </div>
+      <div class="stat-card clickable" :class="{active: sentiments.includes('neutral')}" @click="toggleSentiment('neutral')">
+        <div class="label">中性</div><div class="num">{{ sentimentBase.neutral || 0 }}</div>
+      </div>
+      <div class="stat-card"><div class="label">符合条件评论</div><div class="num">{{ data.samples_total || 0 }}</div></div>
     </div>
     <div class="panel"><h3>痛点主题分布（%）</h3>
       <div style="display:flex;flex-wrap:wrap;gap:20px">
@@ -564,22 +2560,62 @@ const P05 = {
           <el-progress :percentage="v" :show-text="false" :stroke-width="8" color="#d29922"/>
         </div>
       </div>
+      <div v-if="!Object.keys(data.topic_distribution || {}).length" class="muted">当前筛选下暂无已分析主题。</div>
     </div>
-    <div class="panel"><h3>痛点 TOP</h3>
-      <el-table :data="data.top_pain_points" size="small">
-        <el-table-column prop="pain" label="痛点"/>
-        <el-table-column prop="count" label="出现次数" width="110"/>
+    <div class="panel">
+      <h3>痛点 TOP <span class="muted" style="font-weight:400;font-size:12px">出现次数 · 柱状对比</span></h3>
+      <div v-if="painBars.length" class="p05-pain-chart">
+        <div v-for="(p, idx) in painBars" :key="p.pain + idx" class="p05-pain-row">
+          <span class="p05-pain-rank">{{ idx + 1 }}</span>
+          <span class="p05-pain-label" :title="p.pain">{{ p.pain }}</span>
+          <div class="p05-pain-track"><div class="p05-pain-fill" :style="{ width: p.pct + '%' }"/></div>
+          <span class="p05-pain-val">{{ p.count }}</span>
+        </div>
+      </div>
+      <div v-else class="muted">当前筛选下暂无已标注痛点。</div>
+    </div>
+
+    <el-drawer v-model="detailDrawer" :title="detailDrawerTitle" direction="rtl" size="58%" class="p05-detail-drawer">
+      <div class="p05-drawer-toolbar">
+        <el-select v-model="sort" style="width:120px" size="small" @change="onFilterChange">
+          <el-option label="按日期" value="review_date"/>
+          <el-option label="按评分" value="rating"/>
+          <el-option label="按严重度" value="severity"/>
+        </el-select>
+        <el-button size="small" @click="toggleOrder">{{ order === 'desc' ? '降序 ↓' : '升序 ↑' }}</el-button>
+      </div>
+      <el-table :data="data.samples" size="small" v-loading="loading" @sort-change="onSortChange" max-height="calc(100vh - 220px)">
+        <el-table-column prop="review_date" label="日期" width="112" sortable="custom">
+          <template #default="{row}"><span class="muted">{{ (row.review_date||'').slice(0,10) || '暂无数据' }}</span></template>
+        </el-table-column>
+        <el-table-column prop="rating" label="评分" width="72" sortable="custom">
+          <template #default="{row}">{{ row.rating || '—' }}</template>
+        </el-table-column>
+        <el-table-column label="情感" width="86"><template #default="{row}">
+          <el-tag v-if="row.sentiment" :type="row.sentiment==='positive'?'success':row.sentiment==='negative'?'danger':'info'" size="small">{{ SENT_CN[row.sentiment] || row.sentiment }}</el-tag>
+          <span v-else class="muted">—</span>
+        </template></el-table-column>
+        <el-table-column prop="severity" label="严重度" width="88" sortable="custom">
+          <template #default="{row}"><span :style="{color: SEV_COLOR[row.severity] || '#8b97a8'}">{{ row.severity || '—' }}</span></template>
+        </el-table-column>
+        <el-table-column label="站点" width="130">
+          <template #default="{row}">
+            <div>{{ row.site_name || row.domain || '—' }}</div>
+            <div v-if="row.domain && row.domain !== row.site_name" class="muted" style="font-size:11px">{{ row.domain }}</div>
+          </template>
+        </el-table-column>
+        <el-table-column label="产品" min-width="140">
+          <template #default="{row}">
+            <div>{{ row.product_title || '—' }}</div>
+            <div v-if="row.category" class="muted" style="font-size:11px">{{ row.category }}</div>
+          </template>
+        </el-table-column>
+        <el-table-column label="内容" min-width="200"><template #default="{row}">{{ row.content || '—' }}</template></el-table-column>
+        <el-table-column label="主题" width="88"><template #default="{row}">{{ row.topic || '—' }}</template></el-table-column>
+        <el-table-column label="痛点" width="120"><template #default="{row}">{{ row.pain_point || '—' }}</template></el-table-column>
       </el-table>
-    </div>
-    <div class="panel"><h3>评论样本</h3>
-      <el-table :data="data.samples" size="small">
-        <el-table-column prop="rating" label="评分" width="70"/>
-        <el-table-column prop="sentiment" label="情感" width="90"><template #default="{row}"><el-tag :type="row.sentiment==='positive'?'success':row.sentiment==='negative'?'danger':'info'" size="small">{{ row.sentiment }}</el-tag></template></el-table-column>
-        <el-table-column prop="content" label="内容" min-width="300"/>
-        <el-table-column prop="topic" label="主题" width="90"/>
-        <el-table-column prop="pain_point" label="痛点" width="160"/>
-      </el-table>
-    </div>
+      <pager :total="data.samples_total || 0" :page="page" :size="size" @update:page="setPage" @update:size="setSize"/>
+    </el-drawer>
   </div>`,
 };
 
@@ -597,16 +2633,87 @@ const P07 = {
     const events = ref([]);
     const alerts = ref([]);
     const loading = ref(false);
-    const filters = reactive({ event_type: '', severity: '', status: 'open' });
+    const allTypes = Object.keys(EVENT_LABEL);
+    const types = ref(qList("p7_etype"));
+    const severities = ref(qList("p7_sev"));
+    /* 后端默认 status=open；空字符串表示全部状态 */
+    const status = ref(qGet("p7_status", "open"));
+    const keyword = ref(qGet("p7_q"));
+    const range = ref({ days: qNum("p7_days", 0), start: qGet("p7_start"), end: qGet("p7_end") });
+    const sort = ref(qGet("p7_sort", "detected_at") || "detected_at");
+    const order = ref(qGet("p7_order", "desc") || "desc");
+    const page = ref(1);
+    const size = ref(qNum("p7_size", 20));
+    const selection = ref([]);
+    const countBase = ref([]);
+    const rows = computed(() => pageSlice(events.value, page.value, size.value));
+    const severityCounts = computed(() => {
+      const c = { critical: 0, high: 0, medium: 0, low: 0 };
+      countBase.value.forEach((e) => { c[e.severity] = (c[e.severity] || 0) + 1; });
+      return c;
+    });
+    const chips = computed(() => {
+      const out = [];
+      if (types.value.length) out.push({ key: "etype", label: "事件：" + types.value.map((t) => EVENT_LABEL[t]?.text || t).join(" / ") });
+      if (severities.value.length) out.push({ key: "sev", label: "严重度：" + severities.value.join(" / ") });
+      if (status.value) out.push({ key: "status", label: "状态：" + ({ open: "未处理", acknowledged: "已确认", ignored: "已忽略" }[status.value] || status.value) });
+      if (keyword.value.trim()) out.push({ key: "q", label: "关键词：" + keyword.value.trim() });
+      if (range.value.start || range.value.end) out.push({ key: "range", label: "日期：" + (range.value.start || "…") + " ~ " + (range.value.end || "今天") });
+      return out;
+    });
+    const syncUrl = () => qSet({
+      p7_etype: types.value.join(","), p7_sev: severities.value.join(","), p7_status: status.value,
+      p7_q: keyword.value.trim(), p7_sort: sort.value, p7_order: order.value, p7_size: size.value !== 20 ? size.value : "",
+      p7_days: range.value.days || "", p7_start: range.value.start, p7_end: range.value.end,
+    });
     const load = () => {
       loading.value = true;
       const qs = new URLSearchParams();
-      if (filters.event_type) qs.set('event_type', filters.event_type);
-      if (filters.severity) qs.set('severity', filters.severity);
-      if (filters.status) qs.set('status', filters.status);
-      qs.set('limit', '100');
-      api.get('/api/competitor-events?' + qs.toString()).then((d) => (events.value = d)).finally(() => (loading.value = false));
-      api.get('/api/alerts?only_unacknowledged=true&limit=50').then((d) => (alerts.value = d)).catch(() => {});
+      if (types.value.length) qs.set("event_type", types.value.join(","));
+      if (severities.value.length) qs.set("severity", severities.value.join(","));
+      if (status.value) qs.set("status", status.value);
+      if (keyword.value.trim()) qs.set("q", keyword.value.trim());
+      if (range.value.start) qs.set("start", range.value.start);
+      if (range.value.end) qs.set("end", range.value.end);
+      qs.set("sort", sort.value);
+      qs.set("order", order.value);
+      qs.set("limit", "500");
+      api.get("/api/competitor-events?" + qs.toString()).then((d) => (events.value = d)).finally(() => (loading.value = false));
+      /* 严重度计数使用「不含严重度条件」的同范围数据，避免点选后其余卡片归零 */
+      const countQs = new URLSearchParams(qs.toString());
+      countQs.delete("severity");
+      api.get("/api/competitor-events?" + countQs.toString()).then((d) => (countBase.value = d)).catch(() => {});
+      api.get("/api/alerts?only_unacknowledged=true&limit=50").then((d) => (alerts.value = d)).catch(() => {});
+    };
+    const apply = () => { page.value = 1; syncUrl(); load(); };
+    const toggleOrder = () => { order.value = order.value === "desc" ? "asc" : "desc"; apply(); };
+    const quickHigh = () => { severities.value = ["critical", "high"]; status.value = "open"; apply(); };
+    const toggleSeverity = (s) => {
+      const i = severities.value.indexOf(s);
+      if (i >= 0) severities.value.splice(i, 1); else severities.value.push(s);
+      apply();
+    };
+    const removeChip = (key) => {
+      if (key === "etype") types.value = [];
+      else if (key === "sev") severities.value = [];
+      else if (key === "status") status.value = "";
+      else if (key === "q") keyword.value = "";
+      else if (key === "range") range.value = { days: 0, start: "", end: "" };
+      apply();
+    };
+    const resetFilters = () => {
+      types.value = []; severities.value = []; status.value = "open"; keyword.value = "";
+      range.value = { days: 0, start: "", end: "" }; sort.value = "detected_at"; order.value = "desc";
+      apply();
+    };
+    const onSelection = (rowsSel) => { selection.value = rowsSel; };
+    const batchAck = async () => {
+      const targets = selection.value.filter((e) => e.status === "open");
+      if (!targets.length) return ElMessage.warning("所选事件中没有未处理项");
+      await Promise.all(targets.map((e) => api.post(`/api/competitor-events/${e.id}/acknowledge`)));
+      ElMessage.success(`已批量确认 ${targets.length} 条事件`);
+      selection.value = [];
+      load();
     };
     const ack = (id) => api.post(`/api/competitor-events/${id}/acknowledge`).then(load);
     const ignore = (id) => api.post(`/api/competitor-events/${id}/ignore`).then(load);
@@ -618,39 +2725,83 @@ const P07 = {
     const evLabel = (t) => (EVENT_LABEL[t] ? EVENT_LABEL[t].text : t);
     const evType = (t) => (EVENT_LABEL[t] ? EVENT_LABEL[t].type : 'info');
     onMounted(load);
-    return { events, alerts, loading, filters, load, ack, ignore, ackAlert, triage, evLabel, evType, SEVERITY_COLOR, EVENT_LABEL };
+    return {
+      events, rows, alerts, loading, types, severities, status, keyword, range, sort, order,
+      page, size, selection, allTypes, severityCounts, chips, load, apply, toggleOrder, quickHigh,
+      toggleSeverity, removeChip, resetFilters, onSelection, batchAck, ack, ignore, ackAlert, triage,
+      evLabel, evType, SEVERITY_COLOR, EVENT_LABEL,
+      setPage: (v) => { page.value = v; },
+      setSize: (v) => { size.value = v; page.value = 1; },
+    };
   },
   template: `
   <div>
     <h2 class="page-title">竞品监控事件</h2>
-    <div style="margin-bottom:12px">
-      <el-select v-model="filters.event_type" clearable placeholder="事件类型" style="width:140px">
-        <el-option v-for="(v,k) in EVENT_LABEL" :label="v.text" :value="k"/>
-      </el-select>
-      <el-select v-model="filters.severity" clearable placeholder="严重度" style="width:120px;margin-left:8px">
-        <el-option v-for="s in ['critical','high','medium','low']" :label="s" :value="s"/>
-      </el-select>
-      <el-select v-model="filters.status" clearable placeholder="状态" style="width:140px;margin-left:8px">
-        <el-option label="未处理(open)" value="open"/>
-        <el-option label="已确认" value="acknowledged"/>
-        <el-option label="已忽略" value="ignored"/>
-      </el-select>
-      <el-button @click="load" style="margin-left:8px">刷新</el-button>
+    <div class="panel">
+      <h3>筛选条件（多选类型/严重度 + 状态 + 时间 + 关键词）</h3>
+      <div class="filter-bar">
+        <el-select v-model="types" multiple collapse-tags collapse-tags-tooltip clearable placeholder="事件类型（可多选）" style="width:220px" @change="apply">
+          <el-option v-for="(v,k) in EVENT_LABEL" :key="k" :label="v.text" :value="k"/>
+        </el-select>
+        <el-select v-model="severities" multiple collapse-tags clearable placeholder="严重度（可多选）" style="width:190px" @change="apply">
+          <el-option v-for="s in ['critical','high','medium','low']" :key="s" :label="s" :value="s"/>
+        </el-select>
+        <el-select v-model="status" placeholder="状态" style="width:140px" @change="apply">
+          <el-option label="未处理(open)" value="open"/>
+          <el-option label="已确认" value="acknowledged"/>
+          <el-option label="已忽略" value="ignored"/>
+          <el-option label="全部状态" value=""/>
+        </el-select>
+        <range-picker v-model="range" @update:model-value="apply"/>
+        <el-input v-model="keyword" placeholder="搜索变化摘要" clearable style="width:190px" @change="apply" @keyup.enter="apply"/>
+        <el-select v-model="sort" style="width:132px" @change="apply">
+          <el-option label="按检测时间" value="detected_at"/>
+          <el-option label="按严重度" value="severity"/>
+          <el-option label="按事件类型" value="event_type"/>
+        </el-select>
+        <el-button size="small" @click="toggleOrder">{{ order === 'desc' ? '降序 ↓' : '升序 ↑' }}</el-button>
+        <el-button size="small" type="warning" plain @click="quickHigh">高优先</el-button>
+      </div>
+      <filter-chips :items="chips" :total="events.length" @remove="removeChip" @clear="resetFilters"/>
     </div>
-    <el-table :data="events" v-loading="loading" size="small">
-      <el-table-column prop="detected_at" label="检测时间" width="170"><template #default="{row}"><span class="muted">{{ (row.detected_at||'').slice(0,19).replace('T',' ') }}</span></template></el-table-column>
-      <el-table-column prop="event_type" label="事件" width="110"><template #default="{row}"><el-tag size="small" :type="evType(row.event_type)">{{ evLabel(row.event_type) }}</el-tag></template></el-table-column>
-      <el-table-column prop="severity" label="严重度" width="100"><template #default="{row}"><span :style="{color: SEVERITY_COLOR[row.severity], fontWeight:'600'}">{{ row.severity }}</span></template></el-table-column>
-      <el-table-column prop="change_summary" label="变化摘要" min-width="300"/>
-      <el-table-column prop="product_id" label="商品ID" width="90"/>
-      <el-table-column label="操作" width="200">
-        <template #default="{row}">
-          <el-button size="small" type="primary" text @click="ack(row.id)">确认</el-button>
-          <el-button size="small" text @click="ignore(row.id)">忽略</el-button>
-          <el-button size="small" type="warning" text @click="triage(row.id)">审批处置</el-button>
-        </template>
-      </el-table-column>
-    </el-table>
+    <div class="stat-grid">
+      <div class="stat-card clickable" :class="{active: severities.includes('critical')}" @click="toggleSeverity('critical')"><div class="label">Critical</div><div class="num" style="color:#f85149">{{ severityCounts.critical }}</div></div>
+      <div class="stat-card clickable" :class="{active: severities.includes('high')}" @click="toggleSeverity('high')"><div class="label">High</div><div class="num" style="color:#d29922">{{ severityCounts.high }}</div></div>
+      <div class="stat-card clickable" :class="{active: severities.includes('medium')}" @click="toggleSeverity('medium')"><div class="label">Medium</div><div class="num" style="color:#4f8cff">{{ severityCounts.medium }}</div></div>
+      <div class="stat-card clickable" :class="{active: severities.includes('low')}" @click="toggleSeverity('low')"><div class="label">Low</div><div class="num" style="color:#8b97a8">{{ severityCounts.low }}</div></div>
+    </div>
+    <div class="panel">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+        <h3 style="margin:0">事件列表（{{ events.length }} 条）</h3>
+        <div>
+          <el-button size="small" :disabled="!selection.length" @click="batchAck">批量确认（{{ selection.length }}）</el-button>
+          <el-button size="small" @click="load">刷新</el-button>
+        </div>
+      </div>
+      <el-table :data="rows" v-loading="loading" size="small" @selection-change="onSelection">
+        <el-table-column type="selection" width="42"/>
+        <el-table-column prop="detected_at" label="检测时间" width="160"><template #default="{row}"><span class="muted">{{ (row.detected_at||'').slice(0,19).replace('T',' ') }}</span></template></el-table-column>
+        <el-table-column label="竞品" width="150"><template #default="{row}">{{ row.competitor_name || ('#' + row.competitor_id) }}</template></el-table-column>
+        <el-table-column prop="event_type" label="事件" width="110"><template #default="{row}"><el-tag size="small" :type="evType(row.event_type)">{{ evLabel(row.event_type) }}</el-tag></template></el-table-column>
+        <el-table-column prop="severity" label="严重度" width="100"><template #default="{row}"><span :style="{color: SEVERITY_COLOR[row.severity], fontWeight:'600'}">{{ row.severity }}</span></template></el-table-column>
+        <el-table-column label="商品" min-width="180"><template #default="{row}">
+          <div>{{ row.product_title || '—' }}</div>
+          <div v-if="row.product_id" class="muted" style="font-size:11px">商品 #{{ row.product_id }}</div>
+        </template></el-table-column>
+        <el-table-column prop="change_summary" label="变化摘要" min-width="260" show-overflow-tooltip/>
+        <el-table-column label="状态" width="90"><template #default="{row}">
+          <el-tag size="small" :type="row.status==='open'?'warning':row.status==='acknowledged'?'success':'info'">{{ row.status }}</el-tag>
+        </template></el-table-column>
+        <el-table-column label="操作" width="200">
+          <template #default="{row}">
+            <el-button size="small" type="primary" text @click="ack(row.id)">确认</el-button>
+            <el-button size="small" text @click="ignore(row.id)">忽略</el-button>
+            <el-button size="small" type="warning" text @click="triage(row.id)">审批处置</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+      <pager :total="events.length" :page="page" :size="size" @update:page="setPage" @update:size="setSize"/>
+    </div>
     <div class="panel"><h3>未确认告警（{{ alerts.length }}）· <span class="muted">推送通道暂未接入，站内展示</span></h3>
       <el-table :data="alerts" size="small">
         <el-table-column prop="created_at" label="时间" width="170"><template #default="{row}"><span class="muted">{{ (row.created_at||'').slice(0,19).replace('T',' ') }}</span></template></el-table-column>
@@ -673,12 +2824,66 @@ const P08 = {
     const detail = ref(null);
     const loading = ref(false);
     const detailLoading = ref(false);
+    const statusCounts = ref({});
+    const categoryCounts = ref({});
+    const status = ref(qGet("p8_status", ""));
+    const category = ref(qGet("p8_cat"));
+    const scoreBand = ref(qGet("p8_band"));
+    const keyword = ref(qGet("p8_q"));
+    const sort = ref(qGet("p8_sort", "score") || "score");
+    const order = ref(qGet("p8_order", "desc") || "desc");
+    const page = ref(1);
+    const size = ref(qNum("p8_size", 20));
+    const BANDS = [
+      { v: "high", label: "高需求 ≥60", min: 60, max: null },
+      { v: "mid", label: "中需求 40–59", min: 40, max: 59 },
+      { v: "low", label: "低需求 <40", min: null, max: 39 },
+    ];
+    const band = computed(() => BANDS.find((b) => b.v === scoreBand.value));
+    const rows = computed(() => pageSlice(items.value, page.value, size.value));
     const majorCN = (k) => (centers.value.major_topic_system && centers.value.major_topic_system[k]) || k;
     const loadCenters = () => api.get('/api/voc/centers').then((d) => (centers.value = d)).catch(() => {});
-    const loadItems = (status = '') => {
+    const loadItems = () => {
       loading.value = true;
-      api.get('/api/demand-candidates' + (status ? '?status=' + status : '')).then((d) => (items.value = d.items)).finally(() => (loading.value = false));
+      const qs = new URLSearchParams();
+      if (status.value) qs.set("status", status.value);
+      if (category.value) qs.set("category", category.value);
+      if (band.value?.min != null) qs.set("min_score", band.value.min);
+      if (band.value?.max != null) qs.set("max_score", band.value.max);
+      if (keyword.value.trim()) qs.set("q", keyword.value.trim());
+      qs.set("sort", sort.value);
+      qs.set("order", order.value);
+      api.get('/api/demand-candidates?' + qs.toString()).then((d) => {
+        items.value = d.items || [];
+        statusCounts.value = d.status_counts || {};
+        categoryCounts.value = d.category_counts || {};
+      }).finally(() => (loading.value = false));
     };
+    const syncUrl = () => qSet({
+      p8_status: status.value, p8_cat: category.value, p8_band: scoreBand.value, p8_q: keyword.value.trim(),
+      p8_sort: sort.value, p8_order: order.value, p8_size: size.value !== 20 ? size.value : "",
+    });
+    const apply = () => { page.value = 1; syncUrl(); loadItems(); };
+    const chips = computed(() => {
+      const out = [];
+      if (status.value) out.push({ key: "status", label: "状态：" + status.value });
+      if (category.value) out.push({ key: "cat", label: "类别：" + majorCN(category.value) });
+      if (band.value) out.push({ key: "band", label: "评分：" + band.value.label });
+      if (keyword.value.trim()) out.push({ key: "q", label: "关键词：" + keyword.value.trim() });
+      return out;
+    });
+    const removeChip = (key) => {
+      if (key === "status") status.value = "";
+      else if (key === "cat") category.value = "";
+      else if (key === "band") scoreBand.value = "";
+      else if (key === "q") keyword.value = "";
+      apply();
+    };
+    const resetFilters = () => {
+      status.value = ""; category.value = ""; scoreBand.value = ""; keyword.value = "";
+      sort.value = "score"; order.value = "desc"; apply();
+    };
+    const toggleOrder = () => { order.value = order.value === "desc" ? "asc" : "desc"; apply(); };
     const generate = () => api.post('/api/demand-candidates/generate').then((r) => {
       ElMessage.success(`需求候选：新增 ${r.created}，更新 ${r.updated}（窗口 ${r.window_days} 天）`);
       loadItems();
@@ -699,7 +2904,14 @@ const P08 = {
       loadItems();
     });
     onMounted(() => { loadCenters(); loadItems(); });
-    return { centers, items, detail, loading, detailLoading, majorCN, loadItems, loadCenters, generate, openDetail, setStatus, genRationale, genRationaleAll };
+    return {
+      centers, items, rows, detail, loading, detailLoading, majorCN, loadItems, loadCenters, generate,
+      openDetail, setStatus, genRationale, genRationaleAll, statusCounts, categoryCounts, status,
+      category, scoreBand, keyword, sort, order, page, size, band, BANDS, chips, apply, removeChip,
+      resetFilters, toggleOrder,
+      setPage: (v) => { page.value = v; },
+      setSize: (v) => { size.value = v; page.value = 1; },
+    };
   },
   template: `
   <div>
@@ -707,15 +2919,44 @@ const P08 = {
     <div style="margin-bottom:12px">
       <el-button type="primary" @click="generate">从评论生成需求候选（幂等）</el-button>
       <el-button @click="genRationaleAll">补全需求解释（不补评分）</el-button>
-      <el-button @click="loadItems()">全部状态</el-button>
-      <el-button @click="loadItems('draft')">仅 draft</el-button>
       <el-button @click="loadCenters(); loadItems()">刷新</el-button>
+    </div>
+    <div class="panel">
+      <h3>筛选条件（状态 / 类别 / 需求分区间 / 关键词）</h3>
+      <div class="filter-bar">
+        <el-select v-model="status" placeholder="全部状态" clearable style="width:150px" @change="apply">
+          <el-option label="draft（待评审）" value="draft"/>
+          <el-option label="confirmed（已确认）" value="confirmed"/>
+          <el-option label="rejected（已驳回）" value="rejected"/>
+          <el-option label="archived（已归档）" value="archived"/>
+        </el-select>
+        <el-select v-model="category" placeholder="全部类别" clearable filterable style="width:180px" @change="apply">
+          <el-option v-for="(v,k) in categoryCounts" :key="k" :label="majorCN(k) + '（' + v + '）'" :value="k"/>
+        </el-select>
+        <el-select v-model="scoreBand" placeholder="需求分区间" clearable style="width:160px" @change="apply">
+          <el-option v-for="b in BANDS" :key="b.v" :label="b.label" :value="b.v"/>
+        </el-select>
+        <el-input v-model="keyword" placeholder="搜索需求标题 / 描述" clearable style="width:220px" @change="apply" @keyup.enter="apply"/>
+        <el-select v-model="sort" style="width:140px" @change="apply">
+          <el-option label="按需求分" value="score"/>
+          <el-option label="按评论数" value="reviews"/>
+          <el-option label="按涉及商品" value="products"/>
+        </el-select>
+        <el-button size="small" @click="toggleOrder">{{ order === 'desc' ? '降序 ↓' : '升序 ↑' }}</el-button>
+      </div>
+      <filter-chips :items="chips" :total="items.length" @remove="removeChip" @clear="resetFilters"/>
+    </div>
+    <div class="stat-grid">
+      <div class="stat-card clickable" :class="{active: !status}" @click="status=''; apply()"><div class="label">全部候选</div><div class="num">{{ Object.values(statusCounts).reduce((a,b)=>a+b,0) }}</div></div>
+      <div class="stat-card clickable" :class="{active: status==='draft'}" @click="status='draft'; apply()"><div class="label">待评审 draft</div><div class="num">{{ statusCounts.draft || 0 }}</div></div>
+      <div class="stat-card clickable" :class="{active: status==='confirmed'}" @click="status='confirmed'; apply()"><div class="label">已确认</div><div class="num" style="color:#3fb950">{{ statusCounts.confirmed || 0 }}</div></div>
+      <div class="stat-card clickable" :class="{active: status==='rejected'}" @click="status='rejected'; apply()"><div class="label">已驳回</div><div class="num" style="color:#f85149">{{ statusCounts.rejected || 0 }}</div></div>
     </div>
     <div class="stat-grid">
       <div class="stat-card"><div class="label">已分析评论（去重后）</div><div class="num">{{ centers.analyzed_unique }}</div></div>
       <div class="stat-card"><div class="label">评论总数</div><div class="num">{{ centers.total_reviews }}</div></div>
       <div class="stat-card"><div class="label">重复评论剔除</div><div class="num">{{ centers.duplicate_excluded }}</div></div>
-      <div class="stat-card"><div class="label">需求候选</div><div class="num">{{ items.length }}</div></div>
+      <div class="stat-card"><div class="label">当前筛选命中</div><div class="num">{{ items.length }}</div></div>
     </div>
     <div class="panel"><h3>一级主题分布（§4.4 三级主题体系）</h3>
       <div v-for="(v,k) in centers.major_topic_distribution" :key="k" style="margin:8px 0">
@@ -739,8 +2980,8 @@ const P08 = {
       </div>
       <div v-else class="muted">暂无（评论分析产出 feature_request 后展示）</div>
     </div>
-    <div class="panel"><h3>需求候选列表（确定性评分 0–100，人工评审）</h3>
-      <el-table :data="items" v-loading="loading" size="small" @row-click="openDetail" style="cursor:pointer">
+    <div class="panel"><h3>需求候选列表（{{ items.length }} 条 · 确定性评分 0–100，人工评审）</h3>
+      <el-table :data="rows" v-loading="loading" size="small" @row-click="openDetail" style="cursor:pointer">
         <el-table-column prop="demand_score" label="需求分" width="110"><template #default="{row}">
           <el-progress :percentage="Math.round(row.demand_score)" :stroke-width="10" :color="row.demand_score >= 60 ? '#3fb950' : row.demand_score >= 40 ? '#d29922' : '#8b97a8'"/>
         </template></el-table-column>
@@ -757,6 +2998,7 @@ const P08 = {
           <el-button size="small" text @click.stop="setStatus(row,'archive')">归档</el-button>
         </template></el-table-column>
       </el-table>
+      <pager :total="items.length" :page="page" :size="size" @update:page="setPage" @update:size="setSize"/>
       <div class="muted" style="margin-top:8px">点击行查看证据（可追溯到原始评论）；评分公式：Frequency×0.30 + Growth×0.25 + Severity×0.25 + Coverage×0.20（LLM 仅解释不改分）</div>
     </div>
     <el-drawer :model-value="!!detail" size="46%" @close="detail=null">
@@ -850,10 +3092,70 @@ const P09 = {
       runDetail.value = null; loadRuns(); loadItems();
     }).catch(() => ElMessage.error('仅待审批状态可操作'));
 
-    const loadItems = (status = '') => {
+    const statusCounts = ref({});
+    const categoryCounts = ref({});
+    const status = ref(qGet("p9_status", ""));
+    const category = ref(qGet("p9_cat"));
+    const scoreBand = ref(qGet("p9_band"));
+    const confBand = ref(qGet("p9_conf"));
+    const keyword = ref(qGet("p9_q"));
+    const sort = ref(qGet("p9_sort", "score") || "score");
+    const order = ref(qGet("p9_order", "desc") || "desc");
+    const page = ref(1);
+    const size = ref(qNum("p9_size", 20));
+    const BANDS = [
+      { v: "high", label: "机会分 ≥70", min: 70 },
+      { v: "mid", label: "机会分 50–69", min: 50, max: 69 },
+      { v: "low", label: "机会分 <50", max: 49 },
+    ];
+    const CONFS = [{ v: "high", label: "置信度 ≥60%", min: 0.6 }];
+    const band = computed(() => BANDS.find((b) => b.v === scoreBand.value));
+    const conf = computed(() => CONFS.find((c) => c.v === confBand.value));
+    const rows = computed(() => pageSlice(items.value, page.value, size.value));
+    const loadItems = () => {
       loading.value = true;
-      api.get('/api/opportunities' + (status ? '?status=' + status : ''))
-        .then((d) => (items.value = d.items)).finally(() => (loading.value = false));
+      const qs = new URLSearchParams();
+      if (status.value) qs.set("status", status.value);
+      if (category.value) qs.set("category", category.value);
+      if (band.value?.min != null) qs.set("min_score", band.value.min);
+      if (band.value?.max != null) qs.set("max_score", band.value.max);
+      if (conf.value?.min != null) qs.set("min_confidence", conf.value.min);
+      if (keyword.value.trim()) qs.set("q", keyword.value.trim());
+      qs.set("sort", sort.value);
+      qs.set("order", order.value);
+      api.get('/api/opportunities?' + qs.toString())
+        .then((d) => {
+          items.value = d.items || [];
+          statusCounts.value = d.status_counts || {};
+          categoryCounts.value = d.category_counts || {};
+        }).finally(() => (loading.value = false));
+    };
+    const syncUrl = () => qSet({
+      p9_status: status.value, p9_cat: category.value, p9_band: scoreBand.value, p9_conf: confBand.value,
+      p9_q: keyword.value.trim(), p9_sort: sort.value, p9_order: order.value, p9_size: size.value !== 20 ? size.value : "",
+    });
+    const apply = () => { page.value = 1; syncUrl(); loadItems(); };
+    const toggleOrder = () => { order.value = order.value === "desc" ? "asc" : "desc"; apply(); };
+    const chips = computed(() => {
+      const out = [];
+      if (status.value) out.push({ key: "status", label: "状态：" + status.value });
+      if (category.value) out.push({ key: "cat", label: "类目：" + category.value });
+      if (band.value) out.push({ key: "band", label: band.value.label });
+      if (conf.value) out.push({ key: "conf", label: conf.value.label });
+      if (keyword.value.trim()) out.push({ key: "q", label: "关键词：" + keyword.value.trim() });
+      return out;
+    });
+    const removeChip = (key) => {
+      if (key === "status") status.value = "";
+      else if (key === "cat") category.value = "";
+      else if (key === "band") scoreBand.value = "";
+      else if (key === "conf") confBand.value = "";
+      else if (key === "q") keyword.value = "";
+      apply();
+    };
+    const resetFilters = () => {
+      status.value = ""; category.value = ""; scoreBand.value = ""; confBand.value = ""; keyword.value = "";
+      sort.value = "score"; order.value = "desc"; apply();
     };
     const generate = () => api.post('/api/opportunities/generate').then((r) => {
       ElMessage.success(`机会候选：新增 ${r.created}，更新 ${r.updated}，归档 ${r.archived_zombie_drafts}`);
@@ -890,24 +3192,55 @@ const P09 = {
     const scoreColor = (v) => (v >= 70 ? '#3fb950' : v >= 50 ? '#d29922' : '#8b97a8');
     const pct = (v) => Math.round((v || 0) * 100);
     onMounted(() => { loadItems(); loadRuns(); });
-    return { items, loading, detail, drawer, report, form, runs, runDetail, experiments, expForm, finishForm,
+    return { items, rows, loading, detail, drawer, report, form, runs, runDetail, experiments, expForm, finishForm,
       loadItems, loadRuns, openRun, startRun, decideRun, generate, openDetail, setStatus, loadReport, evaluate,
-      loadExperiments, addExperiment, openFinish, finishExperiment, resultTag, scoreColor, pct };
+      loadExperiments, addExperiment, openFinish, finishExperiment, resultTag, scoreColor, pct,
+      statusCounts, categoryCounts, status, category, scoreBand, confBand, keyword, sort, order, page, size,
+      band, conf, BANDS, CONFS, chips, apply, removeChip, resetFilters, toggleOrder,
+      setPage: (v) => { page.value = v; },
+      setSize: (v) => { size.value = v; page.value = 1; } };
   },
   template: `
   <div>
     <h2 class="page-title">商业机会中心</h2>
     <div style="margin-bottom:12px">
       <el-button type="primary" @click="generate">从多源信号生成机会候选（幂等）</el-button>
-      <el-button @click="loadItems()">全部状态</el-button>
-      <el-button @click="loadItems('draft')">仅 draft</el-button>
-      <el-button @click="loadItems('confirmed')">已确认</el-button>
+      <el-button @click="loadItems">刷新</el-button>
+    </div>
+    <div class="panel">
+      <h3>筛选条件（状态 / 类目 / 机会分 / 置信度 / 关键词）</h3>
+      <div class="filter-bar">
+        <el-select v-model="status" placeholder="全部状态" clearable style="width:150px" @change="apply">
+          <el-option label="draft（待评审）" value="draft"/>
+          <el-option label="confirmed（已确认）" value="confirmed"/>
+          <el-option label="validated（已验证）" value="validated"/>
+          <el-option label="rejected（已驳回）" value="rejected"/>
+          <el-option label="archived（已归档）" value="archived"/>
+        </el-select>
+        <el-select v-model="category" placeholder="全部类目" clearable filterable style="width:170px" @change="apply">
+          <el-option v-for="(v,k) in categoryCounts" :key="k" :label="k + '（' + v + '）'" :value="k"/>
+        </el-select>
+        <el-select v-model="scoreBand" placeholder="机会分区间" clearable style="width:160px" @change="apply">
+          <el-option v-for="b in BANDS" :key="b.v" :label="b.label" :value="b.v"/>
+        </el-select>
+        <el-select v-model="confBand" placeholder="置信度" clearable style="width:160px" @change="apply">
+          <el-option v-for="c in CONFS" :key="c.v" :label="c.label" :value="c.v"/>
+        </el-select>
+        <el-input v-model="keyword" placeholder="搜索机会标题 / 说明" clearable style="width:220px" @change="apply" @keyup.enter="apply"/>
+        <el-select v-model="sort" style="width:140px" @change="apply">
+          <el-option label="按机会分" value="score"/>
+          <el-option label="按置信度" value="confidence"/>
+          <el-option label="按证据数" value="evidence"/>
+        </el-select>
+        <el-button size="small" @click="toggleOrder">{{ order === 'desc' ? '降序 ↓' : '升序 ↑' }}</el-button>
+      </div>
+      <filter-chips :items="chips" :total="items.length" @remove="removeChip" @clear="resetFilters"/>
     </div>
     <div class="stat-grid">
-      <div class="stat-card"><div class="label">机会候选</div><div class="num">{{ items.length }}</div></div>
-      <div class="stat-card"><div class="label">高置信（≥0.6）</div><div class="num">{{ items.filter(i => i.confidence >= 0.6).length }}</div></div>
-      <div class="stat-card"><div class="label">已确认</div><div class="num">{{ items.filter(i => i.status === 'confirmed').length }}</div></div>
-      <div class="stat-card"><div class="label">有缺数据</div><div class="num">{{ items.filter(i => i.confidence < 0.6).length }}</div></div>
+      <div class="stat-card clickable" :class="{active: !status}" @click="status=''; apply()"><div class="label">全部候选</div><div class="num">{{ Object.values(statusCounts).reduce((a,b)=>a+b,0) }}</div></div>
+      <div class="stat-card clickable" :class="{active: status==='draft'}" @click="status='draft'; apply()"><div class="label">待评审 draft</div><div class="num">{{ statusCounts.draft || 0 }}</div></div>
+      <div class="stat-card clickable" :class="{active: status==='confirmed'}" @click="status='confirmed'; apply()"><div class="label">已确认</div><div class="num" style="color:#3fb950">{{ statusCounts.confirmed || 0 }}</div></div>
+      <div class="stat-card clickable" :class="{active: confBand==='high'}" @click="confBand = confBand==='high' ? '' : 'high'; apply()"><div class="label">高置信（≥60%）</div><div class="num">{{ items.filter(i => i.confidence >= 0.6).length }}</div></div>
     </div>
     <div class="panel"><h3>工作流审批（Phase 4 · 关键步骤 checkpoint，通过才落库）</h3>
       <div style="margin-bottom:8px">
@@ -951,8 +3284,8 @@ const P09 = {
       </div>
       <div class="muted" style="margin-top:8px">准备阶段只读（不写机会表）；通过后才执行落库，驳回不产生任何业务写入。旧接口「从多源信号生成机会候选」保持直通。</div>
     </div>
-    <div class="panel"><h3>机会列表（确定性评分 0–100 · 缺失分项按可用权重归一）</h3>
-      <el-table :data="items" v-loading="loading" size="small" @row-click="openDetail" style="cursor:pointer">
+    <div class="panel"><h3>机会列表（{{ items.length }} 条 · 确定性评分 0–100 · 缺失分项按可用权重归一）</h3>
+      <el-table :data="rows" v-loading="loading" size="small" @row-click="openDetail" style="cursor:pointer">
         <el-table-column label="机会分" width="110"><template #default="{row}">
           <el-progress :percentage="Math.round(row.total_score)" :stroke-width="10" :color="scoreColor(row.total_score)"/>
         </template></el-table-column>
@@ -971,6 +3304,7 @@ const P09 = {
           <el-button size="small" text @click.stop="setStatus(row,'testing')">验证中</el-button>
         </template></el-table-column>
       </el-table>
+      <pager :total="items.length" :page="page" :size="size" @update:page="setPage" @update:size="setSize"/>
       <div class="muted" style="margin-top:8px">评分：Demand×0.25 + Pain×0.20 + Competition×0.15 + PriceSpace×0.15 + Trend×0.10 + Profitability×0.15；缺失分项不记零，但会降低覆盖率与置信度。</div>
     </div>
     <el-drawer v-model="drawer" size="52%" @close="detail=null; report=null">
@@ -1090,10 +3424,33 @@ const P06 = {
   setup() {
     const reports = ref([]);
     const current = ref(null);
-    const html = computed(() => current.value ? marked.parse(current.value.content_md || "# （无内容）") : "");
+    const html = computed(() => current.value ? renderMarkdown(current.value.content_md || "# （无内容）") : "");
     const question = ref("我想进入激光雕刻机市场，预算 $1000，帮我找一个切入点。");
     const asking = ref(false);
-    const loadList = () => api.get("/api/p06/reports").then((d) => { reports.value = d; if (!current.value && d.length) select(d[0]); });
+    const keyword = ref(qGet("p6_q"));
+    const range = ref({ days: qNum("p6_days", 0), start: qGet("p6_start"), end: qGet("p6_end") });
+    const page = ref(1);
+    const size = ref(qNum("p6_size", 10));
+    const rows = computed(() => pageSlice(reports.value, page.value, size.value));
+    const loadList = () => {
+      const p = new URLSearchParams({ limit: "200" });
+      if (keyword.value.trim()) p.set("q", keyword.value.trim());
+      if (range.value.start) p.set("start", range.value.start);
+      if (range.value.end) p.set("end", range.value.end);
+      api.get("/api/p06/reports?" + p.toString()).then((d) => {
+        reports.value = d;
+        if (current.value && !d.some((r) => r.id === current.value.id)) current.value = d[0] || null;
+        if (!current.value && d.length) select(d[0]);
+      });
+    };
+    const apply = () => {
+      page.value = 1;
+      qSet({
+        p6_q: keyword.value.trim(), p6_days: range.value.days || "",
+        p6_start: range.value.start, p6_end: range.value.end, p6_size: size.value !== 10 ? size.value : "",
+      });
+      loadList();
+    };
     const select = (r) => (current.value = r);
     const ask = async () => {
       asking.value = true;
@@ -1125,7 +3482,10 @@ const P06 = {
       }
     };
     onMounted(loadList);
-    return { reports, current, html, question, asking, select, ask, openSession, exportReport };
+    return { reports, rows, current, html, question, asking, select, ask, openSession, exportReport,
+      keyword, range, page, size, apply, loadList,
+      setPage: (v) => { page.value = v; },
+      setSize: (v) => { size.value = v; page.value = 1; } };
   },
   template: `
   <div>
@@ -1138,13 +3498,24 @@ const P06 = {
       </div>
     </div>
     <div style="display:flex;gap:16px">
-      <el-card style="width:280px;flex-shrink:0">
-        <template #header>历史报告</template>
+      <el-card style="width:330px;flex-shrink:0">
+        <template #header>历史报告（{{ reports.length }}）</template>
+        <div class="filter-bar" style="margin-bottom:8px">
+          <el-input v-model="keyword" placeholder="搜索标题 / 正文" clearable size="small" @change="apply" @keyup.enter="apply"/>
+          <range-picker v-model="range" @update:model-value="apply"/>
+        </div>
         <el-menu>
-          <el-menu-item v-for="r in reports" :key="r.id" index="r.id" @click="select(r)">
-            <el-icon><Document/></el-icon>{{ r.title.slice(0, 22) }}<span v-if="r.chat_session_id" class="sess-link" title="打开来源会话" @click.stop="openSession(r.chat_session_id)">#{{ r.chat_session_id }}</span>
+          <el-menu-item v-for="r in rows" :key="r.id" index="r.id" @click="select(r)">
+            <el-icon><Document/></el-icon>
+            <div style="min-width:0;flex:1">
+              <div style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ r.title }}</div>
+              <div class="muted" style="font-size:11px">{{ (r.created_at || '').slice(0, 16).replace('T', ' ') }} · {{ r.type }}</div>
+            </div>
+            <span v-if="r.chat_session_id" class="sess-link" title="打开来源会话" @click.stop="openSession(r.chat_session_id)">#{{ r.chat_session_id }}</span>
           </el-menu-item>
         </el-menu>
+        <div v-if="!reports.length" class="muted" style="padding:8px 0">没有符合条件的报告。</div>
+        <pager :total="reports.length" :page="page" :size="size" :sizes="[10, 20, 50]" @update:page="setPage" @update:size="setSize"/>
       </el-card>
       <div class="panel bg-markdown" style="flex:1">
         <div v-if="current" style="display:flex;justify-content:flex-end;gap:8px;margin-bottom:8px">
@@ -1170,7 +3541,7 @@ const Console = {
 
     const scrollBottom = () => nextTick(() => { if (listEl.value) listEl.value.scrollTop = listEl.value.scrollHeight; });
     const pushMsg = (m) => { messages.value.push(m); scrollBottom(); };
-    const renderMd = (t) => marked.parse(t || "");
+    const renderMd = (t) => renderMarkdown(t);
 
     // §19.2 会话持久化：服务端多会话（chat_sessions / chat_messages）
     const sessions = ref([]);
@@ -1234,7 +3605,7 @@ const Console = {
       const msg = newAssistant();
       const finish = () => { msg.running = false; asking.value = false; refreshSessions(); scrollBottom(); };
       // §17.4 SSE 真流式：step 事件到达即渲染；session 事件回传服务端会话 id
-      const es = new EventSource(`/api/analyze/stream?q=${encodeURIComponent(q)}&session_id=${current.value || ""}`);
+      const es = new EventSource(`/api/analyze/stream?q=${encodeURIComponent(q)}&session_id=${current.value || ""}&approve=${confirmReport.value ? 1 : 0}`);
       es.addEventListener("session", (e) => {
         try {
           const d = JSON.parse(e.data);
@@ -1243,6 +3614,18 @@ const Console = {
       });
       es.addEventListener("step", (e) => {
         try { msg.steps.push(JSON.parse(e.data)); scrollBottom(); } catch {}
+      });
+      es.addEventListener("token", (e) => {
+        try { msg.text += JSON.parse(e.data).text || ""; scrollBottom(); } catch {}
+      });
+      es.addEventListener("approval", (e) => {
+        try {
+          const d = JSON.parse(e.data);
+          msg.pending = true;
+          msg.threadId = d.thread_id;
+          msg.text = "报告生成前需要确认。检索已完成，通过后才会写入报告。";
+        } catch { msg.text = "等待确认。"; }
+        es.close(); finish();
       });
       es.addEventListener("answer", (e) => {
         try { msg.text = JSON.parse(e.data).answer_md || "（无结果）"; } catch { msg.text = "（无结果）"; }
@@ -1291,17 +3674,73 @@ const Console = {
 
     // §19.2 竞品发现向导（5 步表单）：行业 → 市场 → 站点类型 → 种子 → 确认执行
     const wiz = reactive({
-      visible: false, step: 0, industry: "激光雕刻机", region: "美国", siteType: "shopify",
+      visible: false, step: 0, industry: "激光雕刻机", region: "美国", siteTypes: [],
       seeds: "", running: false, found: [], failed: [], selected: [], crawling: false,
+      keyword: "", suggesting: false, candidates: [], suggestInfo: "",
     });
-    const wizMarket = computed(() =>
-      [wiz.industry.trim(), wiz.region !== "全球" ? wiz.region : "", wiz.siteType === "shopify" ? "Shopify" : ""].filter(Boolean).join(" ")
+    const industryOptions = ref([]);
+    const siteTypeLabel = computed(() =>
+      wiz.siteTypes.length ? wiz.siteTypes.map((c) => SITE_TYPE_LABELS[c] || c).join(" / ") : "全部类型"
     );
+    const wizMarket = computed(() =>
+      [wiz.industry.trim(), wiz.region !== "全球" ? wiz.region : "",
+        wiz.siteTypes.length === 1 && wiz.siteTypes[0] === "shopify" ? "Shopify" : ""].filter(Boolean).join(" ")
+    );
+    // 行业改动后同步检索关键词（仅当用户未自定义关键词），避免第 4 步仍沿用打开向导时的旧行业
+    watch(() => wiz.industry, (val, old) => {
+      if (!wiz.keyword.trim() || wiz.keyword === old) wiz.keyword = val;
+    });
     const openWizard = () => {
-      Object.assign(wiz, { visible: true, step: 0, running: false, found: [], failed: [], selected: [], crawling: false });
+      Object.assign(wiz, { visible: true, step: 0, running: false, found: [], failed: [], selected: [], crawling: false,
+        keyword: wiz.industry || "", suggesting: false, candidates: [], suggestInfo: "" });
+      if (!industryOptions.value.length) {
+        api.get("/api/v1/industries")
+          .then((d) => (industryOptions.value = (Array.isArray(d) ? d : d.items || []).filter((i) => i.status === "active")))
+          .catch(() => {});
+      }
     };
     const wizNext = () => { if (wiz.step < 4) wiz.step += 1; };
     const wizPrev = () => { if (wiz.step > 0) wiz.step -= 1; };
+    const _seedList = () => wiz.seeds.split(/[\s,，;；]+/).map((s) => s.trim()).filter(Boolean);
+    const seedCount = computed(() => _seedList().length);
+    const seedAdded = (domain) => _seedList().some((s) => s.toLowerCase() === domain.toLowerCase());
+    const addPresetSeed = (domain) => {
+      if (!domain) return;
+      const list = _seedList();
+      const i = list.findIndex((s) => s.toLowerCase() === domain.toLowerCase());
+      if (i >= 0) list.splice(i, 1); else list.push(domain);
+      wiz.seeds = list.join(", ");
+    };
+    const suggestSites = async () => {
+      const kw = (wiz.keyword || wiz.industry || "").trim();
+      if (!kw) { ElMessage.warning("请先输入中文或英文关键词"); return; }
+      wiz.suggesting = true; wiz.candidates = []; wiz.suggestInfo = "";
+      try {
+        const r = await api.post("/api/discovery/suggest", {
+          keyword: kw,
+          market: wiz.region,
+          site_type: wiz.siteTypes.length ? wiz.siteTypes.join(",") : "all",
+        });
+        if (!r.ok) { wiz.suggestInfo = r.error || "检索失败"; return; }
+        const t = r.translated || {};
+        const terms = [t.category_en, ...(t.synonyms || []), ...Object.values(t.local_terms || {})].filter(Boolean);
+        wiz.candidates = r.candidates || [];
+        const st = r.stats || {};
+        const stages = [
+          `${r.queries.length} 条查询`, `原始 ${st.raw || 0}`, `去重 ${st.unique || 0} 域名`,
+          `过滤 ${st.blocked || 0} 个平台/媒体域`,
+        ];
+        if (st.article) stages.push(`文章反查 ${st.article}`);
+        stages.push(`探测 ${st.probed || 0}`);
+        wiz.suggestInfo = `译文：${terms.join(" / ") || "—"}；${stages.join(" · ")} → 保留 ${wiz.candidates.length} 个候选`
+          + (st.relaxed ? "（已放宽评分阈值，含推测项）" : "")
+          + (wiz.candidates.length ? "" : "（可换关键词、放宽站点类型，或直接手动填种子）");
+      } catch (e) {
+        wiz.suggestInfo = "检索请求失败：" + e;
+      } finally {
+        wiz.suggesting = false;
+      }
+    };
     const toggleCand = (id) => {
       const i = wiz.selected.indexOf(id);
       if (i >= 0) wiz.selected.splice(i, 1); else wiz.selected.push(id);
@@ -1320,7 +3759,7 @@ const Console = {
         wiz.found = r.found || [];
         wiz.failed = r.failed || [];
         wiz.selected = wiz.found.map((c) => c.id);
-        await addStep(msg, "Discovery Agent", `发现 ${wiz.found.length} 个候选竞品（失败 ${wiz.failed.length}）`);
+        await addStep(msg, "Discovery Agent", `发现 ${wiz.found.length} 个候选竞品（失败 ${wiz.failed.length}${(r.merged || []).length ? `，子域归并 ${r.merged.length}` : ""}）`);
         msg.text = wiz.found.length
           ? `**发现 ${wiz.found.length} 个候选竞品：**\n\n` + wiz.found.slice(0, 10).map((c) => `- ${c.name || c.domain}（${c.domain}）`).join("\n") + "\n\n已写入「竞品」页；在向导中勾选可一键触发全店采集。"
           : "本轮未发现新竞品：可换关键词，或在「竞品」页手动添加。";
@@ -1341,16 +3780,39 @@ const Console = {
       pushMsg(um);
       asking.value = true;
       const msg = newAssistant();
+      const okList = [];
+      const badList = [];
       try {
         for (const id of wiz.selected) {
           const c = wiz.found.find((x) => x.id === id);
-          await addStep(msg, "Shopify Crawler", `${(c && c.domain) || "#" + id} 全店采集中…`);
-          await api.post(`/api/competitors/${id}/crawl`);
+          const name = (c && c.domain) || "#" + id;
+          await addStep(msg, "Shopify Crawler", `${name} 全店采集中…`);
+          try {
+            const resp = await fetch(`/api/competitors/${id}/crawl`, { method: "POST" });
+            if (!resp.ok) {
+              let detail = "";
+              try { const j = await resp.json(); detail = (j && (j.detail || j.error)) || ""; } catch {}
+              throw { status: resp.status, detail: detail || "请求被拒绝" };
+            }
+            const r = await resp.json();
+            const results = (r && r.results) || {};
+            let failed = 0;
+            Object.values(results).forEach((v) => { failed += (v && v.failed) || 0; });
+            if (failed) badList.push(`${name}：${failed} 个商品落库失败（详见服务端日志）`);
+            else okList.push(name);
+          } catch (e) {
+            const status = (e && e.status) || (typeof e === "number" ? e : 0);
+            const detail = (e && e.detail) || (e && e.message) || "网络异常";
+            badList.push(`${name}：${status ? status + " " : ""}${detail}`);
+          }
         }
-        msg.text = `已对 **${wiz.selected.length}** 个竞品触发全店采集 → 「竞品」/「商品」页查看。`;
+        if (badList.length) {
+          msg.error = true;
+          msg.text = `全店采集完成 ${okList.length} 个，异常 ${badList.length} 个：\n- ${badList.join("\n- ")}`;
+        } else {
+          msg.text = `已对 **${okList.length}** 个竞品完成全店采集 → 「竞品」/「商品」页查看。`;
+        }
         wiz.visible = false;
-      } catch {
-        msg.error = true; msg.text = "批量采集部分失败：请查看服务端日志。";
       } finally {
         msg.running = false; asking.value = false; wiz.crawling = false;
         saveMsg(um); saveMsg(msg);
@@ -1445,14 +3907,28 @@ const Console = {
     // 右侧数据浏览（§17.2 右栏 · §19.2-9 竞品树 → 商品 → 详情下钻）
     const side = reactive({ tab: "tree", reports: [] });
     // §19.3 语义搜索（Embedding 检索）
-    const sem = reactive({ q: "", results: [], loading: false, building: false, note: "", done: false });
+    const sem = reactive({ q: "", results: [], loading: false, building: false, note: "", done: false, hybrid: true });
+    const confirmReport = ref(false);
+    const decideReport = async (msg, approved) => {
+      if (!msg.threadId) return;
+      msg.running = true; msg.pending = false;
+      try {
+        const r = await api.post("/api/analyze/resume", { thread_id: msg.threadId, approved });
+        msg.steps = r.steps || msg.steps;
+        msg.text = r.answer_md || (approved ? "（无结果）" : "已驳回，未写入报告。");
+      } catch (e) {
+        msg.error = true;
+        msg.text = `确认失败：${e.message || e}`;
+      } finally { msg.running = false; scrollBottom(); }
+    };
     const semSearch = async () => {
       if (!sem.q.trim()) return;
       sem.loading = true; sem.done = false; sem.note = "";
       try {
-        const d = await api.get(`/api/search/semantic?q=${encodeURIComponent(sem.q.trim())}`);
+        const path = sem.hybrid ? "/api/search/hybrid" : "/api/search/semantic";
+        const d = await api.get(`${path}?q=${encodeURIComponent(sem.q.trim())}`);
         if (d.available === false) { sem.note = d.detail || "向量引擎不可用（云端模式或未拉取 bge-m3）"; sem.results = []; }
-        else { sem.results = d.results || []; sem.note = `索引 ${d.indexed || 0} 条 · ${d.model}`; }
+        else { sem.results = d.results || []; sem.note = `${d.engine || "vector"} · 索引 ${d.indexed || 0} 条${d.model ? " · " + d.model : ""}`; }
       } catch { sem.note = "搜索失败"; }
       finally { sem.loading = false; sem.done = true; }
     };
@@ -1460,7 +3936,10 @@ const Console = {
       sem.building = true; sem.note = "";
       try {
         const d = await api.post("/api/search/embed");
-        sem.note = d.available === false ? (d.detail || "向量引擎不可用") : `已构建 ${d.embedded} 条向量（${d.model}）`;
+        const rag = await api.post("/api/search/rag/index");
+        const vecNote = d.available === false ? (d.detail || "实体向量不可用") : `实体向量 ${d.embedded} 条`;
+        const ragNote = rag.available === false ? `片段已切分，向量未写入：${rag.detail || ""}` : `片段向量 ${rag.embedded || 0} 条`;
+        sem.note = `${vecNote}；${ragNote}`;
       } catch { sem.note = "构建失败"; }
       finally { sem.building = false; }
     };
@@ -1498,12 +3977,14 @@ const Console = {
     onMounted(() => { loadSide(); initSessions(); });
 
     return {
-      messages, input, asking, listEl, renderMd, ask, chips,
+      messages, input, asking, listEl, renderMd, ask, chips, confirmReport, decideReport,
       csvDialog, onCsvFile, engine, pull, startPull, side, loadSide,
       treeKey, treeProps, loadNode, onNodeClick, detail,
       sem, semSearch, semBuild, semOpen,
       sessions, current, switchSession, newSession, removeSession,
       wiz, wizMarket, openWizard, wizNext, wizPrev, wizRun, wizCrawl, toggleCand,
+      PRESET_SEEDS, seedAdded, addPresetSeed, suggestSites,
+      SITE_TYPE_GROUPS, siteTypeLabel, seedCount, industryOptions,
     };
   },
   template: `
@@ -1535,7 +4016,12 @@ const Console = {
         </div>
         <div class="chat-list" ref="listEl">
           <div v-if="!messages.length" class="welcome">
-            <div class="hello">你好，我是竞品雷达 AI。直接问商业问题，或点下方快捷指令开始：</div>
+            <div class="hello">
+              <div style="font-size:18px;font-weight:900;color:var(--neon);margin-bottom:4px;letter-spacing:.5px">商擎 AI · BIZENGINE</div>
+              <div style="font-size:11px;color:var(--muted);letter-spacing:1.4px;margin-bottom:10px">AI-POWERED BUSINESS INTELLIGENCE PLATFORM</div>
+              <div style="font-size:13px;color:var(--text);margin-bottom:4px">洞察市场 · 发现机会 · 驱动增长</div>
+              <div style="font-size:12px;color:var(--muted)">让商业情报成为增长决策的引擎。直接提问，或点下方快捷指令开始：</div>
+            </div>
             <div class="chips">
               <span class="chip" v-for="c in chips" :key="c.label" @click="c.action">{{ c.label }}</span>
             </div>
@@ -1549,6 +4035,10 @@ const Console = {
               </div>
               <div v-if="m.running && !m.text" class="muted running">执行中…</div>
               <div v-if="m.text" class="md bg-markdown" :class="{ err: m.error }" v-html="renderMd(m.text)"></div>
+              <div v-if="m.pending" style="display:flex;gap:8px;margin-top:8px">
+                <el-button size="small" type="primary" @click="decideReport(m, true)">通过并生成报告</el-button>
+                <el-button size="small" @click="decideReport(m, false)">驳回</el-button>
+              </div>
             </div>
           </div>
         </div>
@@ -1557,6 +4047,7 @@ const Console = {
         </div>
         <div class="chat-input">
           <el-input v-model="input" type="textarea" :rows="2" placeholder="例如：分析 xtool 的价格策略 / 激光雕刻机美国市场切入点" @keyup.enter.exact.prevent="ask()"/>
+          <el-checkbox v-model="confirmReport">报告先确认</el-checkbox>
           <el-button type="primary" :loading="asking" @click="ask()" style="align-self:flex-end">发送</el-button>
         </div>
       </div>
@@ -1598,12 +4089,13 @@ const Console = {
                 <template #append><el-button size="small" :loading="sem.loading" @click="semSearch">搜索</el-button></template>
               </el-input>
               <div class="sem-bar">
+                <el-checkbox v-model="sem.hybrid" size="small">混合检索</el-checkbox>
                 <el-button text size="small" :loading="sem.building" @click="semBuild">构建/更新向量</el-button>
                 <span v-if="sem.note" class="muted sem-note">{{ sem.note }}</span>
               </div>
               <div v-for="r in sem.results" :key="r.kind + '-' + r.id" class="sem-item" @click="semOpen(r)">
                 <div class="sem-head">
-                  <span class="chip-type" :class="r.kind">{{ r.kind === 'product' ? '商品' : '评论' }}</span>
+                  <span class="chip-type" :class="r.kind">{{ {product:'商品', review:'评论', ad:'广告', report:'报告'}[r.kind] || r.kind }}</span>
                   <span class="sem-title">{{ r.title }}</span>
                   <span class="sem-score">{{ r.score }}</span>
                 </div>
@@ -1637,8 +4129,11 @@ const Console = {
       </el-steps>
       <div class="wiz-body">
         <div v-if="wiz.step === 0">
-          <div class="wiz-tip muted">要分析哪个行业 / 品类？</div>
-          <el-input v-model="wiz.industry" placeholder="如：激光雕刻机 / 宠物用品"/>
+          <div class="wiz-tip muted">要分析哪个行业 / 品类？可从标准行业库选择，也可直接输入新品类。</div>
+          <el-select v-model="wiz.industry" filterable allow-create default-first-option
+                     placeholder="如：激光雕刻机 / 宠物用品" style="width:100%">
+            <el-option v-for="i in industryOptions" :key="i.id" :label="i.name" :value="i.name"/>
+          </el-select>
         </div>
         <div v-else-if="wiz.step === 1">
           <div class="wiz-tip muted">目标市场（国家 / 地区）？</div>
@@ -1648,23 +4143,63 @@ const Console = {
           <label class="wiz-radio"><input type="radio" value="全球" v-model="wiz.region"/> 全球</label>
         </div>
         <div v-else-if="wiz.step === 2">
-          <div class="wiz-tip muted">优先探测哪类站点？</div>
-          <label class="wiz-radio"><input type="radio" value="shopify" v-model="wiz.siteType"/> Shopify 独立站（products.json 全店采集）</label>
-          <label class="wiz-radio"><input type="radio" value="all" v-model="wiz.siteType"/> 全部类型</label>
+          <div class="wiz-tip muted">优先探测哪类站点？可多选；一个都不选 = 全部类型。</div>
+          <div class="wiz-type-groups">
+            <div v-for="g in SITE_TYPE_GROUPS" :key="g.key" class="wiz-type-group">
+              <div class="wiz-type-title">{{ g.label }}<span class="muted">{{ g.desc }}</span></div>
+              <div class="wiz-type-chips">
+                <label v-for="t in g.items" :key="g.key + '-' + t.code" class="wiz-chip wiz-type-chip"
+                       :class="{ added: wiz.siteTypes.includes(t.code) }">
+                  <input type="checkbox" :value="t.code" v-model="wiz.siteTypes"/>{{ t.label }}
+                  <small v-if="t.cap">{{ t.cap }}</small>
+                </label>
+              </div>
+            </div>
+          </div>
+          <div class="wiz-type-foot">
+            <span class="muted">已选：{{ siteTypeLabel }}</span>
+            <el-button size="small" text @click="wiz.siteTypes = []">全部类型</el-button>
+          </div>
         </div>
         <div v-else-if="wiz.step === 3">
-          <div class="wiz-tip muted">可选：填入已知竞品域名作为种子（逗号 / 换行分隔）</div>
+          <div class="wiz-suggest">
+            <el-input v-model="wiz.keyword" placeholder="输入中文关键词自动翻译检索，如：宠物烘焙零食" clearable
+                      @keyup.enter="suggestSites"/>
+            <el-button type="primary" :loading="wiz.suggesting" @click="suggestSites">全网搜索</el-button>
+          </div>
+          <div v-if="wiz.suggestInfo" class="wiz-tip muted">{{ wiz.suggestInfo }}</div>
+          <div v-if="wiz.candidates.length" class="wiz-preset-chips wiz-candidate-list">
+            <span v-for="c in wiz.candidates" :key="c.domain" class="wiz-chip"
+                  :class="{ added: seedAdded(c.domain) }" :title="(c.reasons || []).join(' / ') + '｜' + (c.title || '')"
+                  @click="addPresetSeed(c.domain)">{{ c.domain }}<small>{{ c.platform }} · {{ c.score }}分{{ c.is_guess ? ' · 推测' : '' }}</small></span>
+          </div>
+          <div class="wiz-tip muted">可选：填入已知竞品域名作为种子（逗号 / 换行分隔）；不确定时从上方检索结果或下方备选点击加入。</div>
           <el-input v-model="wiz.seeds" type="textarea" :rows="3" placeholder="xtool.com, ortur.net"/>
+          <div class="wiz-seed-count muted">已选 {{ seedCount }} 个种子<span v-if="seedCount"> · 再次点击已选标签可移除</span></div>
+          <div class="wiz-presets">
+            <div class="wiz-preset-scroll">
+              <div v-for="g in PRESET_SEEDS" :key="g.group" class="wiz-preset-group">
+                <div class="wiz-preset-title">{{ g.group }}</div>
+                <div class="wiz-preset-chips">
+                  <span v-for="s in g.items" :key="s.domain" class="wiz-chip"
+                        :class="{ added: seedAdded(s.domain) }" :title="s.domain"
+                        @click="addPresetSeed(s.domain)">{{ s.label }}<small>{{ s.domain }}</small></span>
+                </div>
+              </div>
+            </div>
+            <div class="wiz-tip muted">备选仅为各行业常见独立站示例，用于快速试跑；请按真实竞品调整。</div>
+          </div>
         </div>
         <div v-else>
           <div class="wiz-tip muted">确认条件并执行：</div>
-          <div class="wiz-summary">行业 <b>{{ wiz.industry || '（未填）' }}</b> · 市场 <b>{{ wiz.region }}</b> · 站点 <b>{{ wiz.siteType === 'shopify' ? 'Shopify 独立站' : '全部' }}</b> · 种子 <b>{{ wiz.seeds ? '有' : '无' }}</b></div>
+          <div class="wiz-summary">行业 <b>{{ wiz.industry || '（未填）' }}</b> · 市场 <b>{{ wiz.region }}</b> · 站点 <b>{{ siteTypeLabel }}</b> · 种子 <b>{{ seedCount ? seedCount + ' 个' : '无' }}</b></div>
+          <div class="wiz-tip muted">执行时会按行业 + 市场生成检索词，最多探测 12 个候选域名；站点类型用于过滤识别结果。</div>
           <el-button type="primary" :loading="wiz.running" :disabled="!wiz.industry.trim()" @click="wizRun">开始发现</el-button>
           <div v-if="wiz.found.length" class="wiz-results">
             <div class="muted" style="margin:12px 0 6px">发现 {{ wiz.found.length }} 个候选（勾选后可触发全店采集）：</div>
             <div v-for="c in wiz.found" :key="c.id" class="wiz-cand">
               <label><input type="checkbox" :checked="wiz.selected.includes(c.id)" @change="toggleCand(c.id)"/>
-                <b>{{ c.name || c.domain }}</b> <span class="muted">· {{ c.domain }} · 商品 {{ c.product_count ?? '-' }}</span></label>
+                <b>{{ c.name || c.domain }}</b> <span class="muted">· {{ c.domain }} · 商品 {{ c.product_count ? c.product_count : '未采集' }}</span></label>
             </div>
             <el-button type="primary" size="small" style="margin-top:10px" :loading="wiz.crawling" :disabled="!wiz.selected.length" @click="wizCrawl">对勾选（{{ wiz.selected.length }}）触发全店采集</el-button>
           </div>
@@ -1685,13 +4220,17 @@ const P13 = {
   setup() {
     const competitors = ref([]);
     const cid = ref(null);
-    const tab = ref('price');
-    const days = ref(90);
+    const tab = ref(qGet("p13_tab", "price") || "price");
+    const cids = ref(qList("p13_cids").map(Number).filter(Boolean));
+    const range = ref({ days: qNum("p13_days", 90), start: qGet("p13_start"), end: qGet("p13_end") });
     const data = ref(null);
     const review = ref(null);
     const ads = ref(null);
+    const reviewSeries = ref([]);
+    const adSeries = ref([]);
     const loading = ref(false);
     const selId = ref(null);
+    const COLORS = ['#4e6ef2', '#d29922', '#3fb950'];
 
     const load = async () => {
       if (!cid.value) { data.value = null; return; }
@@ -1703,25 +4242,48 @@ const P13 = {
       finally { loading.value = false; }
     };
 
+    const nameOf = (id) => (competitors.value.find((c) => c.id === id)?.name || ('#' + id));
+    const trendQuery = (id, base) => {
+      const p = new URLSearchParams({ competitor_id: id, days: range.value.days || 90 });
+      if (range.value.start) p.set("start", range.value.start);
+      if (range.value.end) p.set("end", range.value.end);
+      return "/api/trends/" + base + "?" + p.toString();
+    };
+
     const loadReview = async () => {
-      if (!cid.value) { review.value = null; return; }
+      const ids = cids.value.length ? cids.value : (cid.value ? [cid.value] : []);
+      if (!ids.length) { reviewSeries.value = []; review.value = null; return; }
       loading.value = true;
       try {
-        review.value = await api.get(`/api/trends/reviews?competitor_id=${cid.value}&days=${days.value}`);
-      } catch { review.value = null; }
-      finally { loading.value = false; }
+        const res = await Promise.all(ids.map((id) => api.get(trendQuery(id, "reviews")).catch(() => null)));
+        reviewSeries.value = res.map((d, i) => ({
+          id: ids[i], name: nameOf(ids[i]), points: (d && d.points) || [], product_count: (d && d.product_count) || 0,
+        }));
+        review.value = { product_count: reviewSeries.value.reduce((a, s) => a + s.product_count, 0) };
+      } finally { loading.value = false; }
     };
 
     const loadAds = async () => {
-      if (!cid.value) { ads.value = null; return; }
+      const ids = cids.value.length ? cids.value : (cid.value ? [cid.value] : []);
+      if (!ids.length) { adSeries.value = []; ads.value = null; return; }
       loading.value = true;
       try {
-        ads.value = await api.get(`/api/trends/ads?competitor_id=${cid.value}&days=${days.value}`);
-      } catch { ads.value = null; }
-      finally { loading.value = false; }
+        const res = await Promise.all(ids.map((id) => api.get(trendQuery(id, "ads")).catch(() => null)));
+        adSeries.value = res.map((d, i) => ({
+          id: ids[i], name: nameOf(ids[i]), points: (d && d.points) || [], ad_count: (d && d.ad_count) || 0,
+        }));
+        ads.value = { ad_count: adSeries.value.reduce((a, s) => a + s.ad_count, 0) };
+      } finally { loading.value = false; }
     };
 
     const loadTrend = () => (tab.value === 'price' ? load() : tab.value === 'reviews' ? loadReview() : loadAds());
+    const syncUrl = () => qSet({
+      p13_tab: tab.value, p13_cids: cids.value.join(","),
+      p13_days: range.value.days || "", p13_start: range.value.start, p13_end: range.value.end,
+    });
+    const onTabChange = () => { syncUrl(); loadTrend(); };
+    const onCidsChange = () => { syncUrl(); loadTrend(); };
+    const onRangeChange = () => { syncUrl(); loadTrend(); };
 
     const sel = computed(() => ((data.value && data.value.products) || []).find((p) => p.id === selId.value) || null);
 
@@ -1748,33 +4310,45 @@ const P13 = {
       return { W, H, padX, padY, pts, x, y, line, cmpLine, grid, first: pts[0], last: pts[pts.length - 1] };
     });
 
-    // 评论 / 广告趋势：复用同一折线绘制（多序列共用 Y 轴）
-    const buildSeriesChart = (rows, keys) => {
-      rows = (rows || []).filter((r) => r.date && keys.some((k) => r[k] != null));
-      if (!rows.length) return null;
+    /* 多竞品叠加：同一指标、共用 Y 轴，最多 3 条序列 */
+    const buildOverlay = (series, key) => {
+      const datasets = (series || []).map((s) => ({
+        name: s.name,
+        pts: (s.points || []).filter((p) => p.date && p[key] != null).map((p) => ({ date: p.date, v: p[key] })),
+      })).filter((s) => s.pts.length);
+      if (!datasets.length) return null;
       const W = 620, H = 240, padX = 50, padY = 22;
-      const vals = rows.flatMap((r) => keys.map((k) => r[k]).filter((v) => v != null));
+      const allDates = [...new Set(datasets.flatMap((s) => s.pts.map((p) => p.date)))].sort();
+      const vals = datasets.flatMap((s) => s.pts.map((p) => p.v));
       let min = Math.min(...vals), max = Math.max(...vals);
       if (min === max) { min -= 1; max += 1; }
-      const fmt = (v) => (Math.abs(v) >= 1000 ? Math.round(v) : Math.round(v * 100) / 100);
-      const t0 = Date.parse(rows[0].date), t1 = Date.parse(rows[rows.length - 1].date), tspan = t1 - t0 || 1;
-      const x = (t) => padX + ((W - padX * 2) * (t - t0)) / tspan;
+      const t0 = Date.parse(allDates[0]), t1 = Date.parse(allDates[allDates.length - 1]), tspan = t1 - t0 || 1;
+      const x = (d) => padX + ((W - padX * 2) * (Date.parse(d) - t0)) / tspan;
       const y = (v) => H - padY - ((H - padY * 2) * (v - min)) / (max - min);
-      const lines = {};
-      for (const k of keys) {
-        const pts = rows.filter((r) => r[k] != null).map((r) => ({ t: Date.parse(r.date), v: r[k] }));
-        lines[k] = pts.length
-          ? pts.map((p, i) => `${i ? 'L' : 'M'}${x(p.t).toFixed(1)},${y(p.v).toFixed(1)}`).join(' ')
-          : null;
-      }
-      const pts = rows.map((r) => ({ ...r, t: Date.parse(r.date) }));
-      return { W, H, padX, padY, pts, x, y, lines,
-        grid: [min, (min + max) / 2, max].map((v) => ({ v: fmt(v), y: y(v) })),
-        first: rows[0], last: rows[rows.length - 1] };
+      const lines = datasets.map((s, i) => ({
+        name: s.name,
+        color: COLORS[i % COLORS.length],
+        d: s.pts.map((p, j) => `${j ? 'L' : 'M'}${x(p.date).toFixed(1)},${y(p.v).toFixed(1)}`).join(' '),
+      }));
+      return {
+        W, H, padX, padY, lines, datasets,
+        grid: [min, (min + max) / 2, max].map((v) => ({ v: Math.round(v * 100) / 100, y: y(v) })),
+        first: allDates[0], last: allDates[allDates.length - 1],
+      };
     };
 
-    const reviewChart = computed(() => buildSeriesChart(review.value && review.value.points, ['review_count']));
-    const adChart = computed(() => buildSeriesChart(ads.value && ads.value.points, ['ads', 'new_ads']));
+    const reviewChart = computed(() => buildOverlay(reviewSeries.value, 'review_count'));
+    const adChart = computed(() => buildOverlay(adSeries.value, 'ads'));
+    const reviewSummary = computed(() => (reviewSeries.value || []).map((s) => {
+      const pts = (s.points || []).filter((p) => p.review_count != null);
+      const last = pts[pts.length - 1] || {};
+      return { name: s.name, days: pts.length, last: last.review_count ?? '—', rating: last.avg_rating ?? '—', products: last.products ?? '—' };
+    }));
+    const adsSummary = computed(() => (adSeries.value || []).map((s) => {
+      const pts = (s.points || []).filter((p) => p.ads != null);
+      const last = pts[pts.length - 1] || {};
+      return { name: s.name, days: pts.length, ads: last.ads ?? '—', new_ads: last.new_ads ?? '—', cumulative: last.cumulative_ads ?? '—' };
+    }));
     const coolingCount = computed(() => {
       const stores = (data.value && data.value.price_monitor && data.value.price_monitor.stores) || [];
       return stores.filter((s) => (s.cooldown_remaining_seconds || 0) > 0).length;
@@ -1782,37 +4356,39 @@ const P13 = {
 
     onMounted(async () => {
       competitors.value = await api.get("/api/p02/competitors").catch(() => []);
-      if (competitors.value.length) { cid.value = competitors.value[0].id; await loadTrend(); }
+      if (competitors.value.length) {
+        cid.value = competitors.value[0].id;
+        if (!cids.value.length) cids.value = [competitors.value[0].id];
+        await loadTrend();
+      }
     });
-    watch(cid, loadTrend);
+    watch(cid, () => { if (tab.value === 'price') load(); });
 
-    return { competitors, cid, tab, days, data, review, ads, loading, selId, sel, chart, reviewChart, adChart,
-      coolingCount, load, loadTrend, buildSeriesChart };
+    return { competitors, cid, cids, tab, range, data, review, ads, loading, selId, sel, chart, reviewChart, adChart,
+      reviewSummary, adsSummary, reviewSeries, adSeries, coolingCount, load, loadTrend, onTabChange, onCidsChange, onRangeChange };
   },
   template: `
   <div>
     <h2 class="page-title">趋势分析</h2>
     <div class="panel">
-      <el-radio-group v-model="tab" size="small" @change="loadTrend">
+      <el-radio-group v-model="tab" size="small" @change="onTabChange">
         <el-radio-button label="price">价格</el-radio-button>
         <el-radio-button label="reviews">评论</el-radio-button>
         <el-radio-button label="ads">广告</el-radio-button>
       </el-radio-group>
       <div class="trend-bar" style="margin-top:10px">
-        <el-select v-model="cid" placeholder="选择竞品" style="width:280px">
+        <el-select v-if="tab === 'price'" v-model="cid" placeholder="选择竞品" style="width:280px">
           <el-option v-for="c in competitors" :key="c.id" :value="c.id" :label="c.name + ' · ' + c.domain"/>
         </el-select>
-        <el-select v-if="tab !== 'price'" v-model="days" style="width:120px" @change="loadTrend">
-          <el-option :value="30" label="近 30 天"/>
-          <el-option :value="90" label="近 90 天"/>
-          <el-option :value="180" label="近 180 天"/>
-          <el-option :value="365" label="近 365 天"/>
+        <el-select v-else v-model="cids" multiple collapse-tags collapse-tags-tooltip placeholder="选择竞品（最多 3 个叠加）" style="width:380px" @change="onCidsChange">
+          <el-option v-for="c in competitors" :key="c.id" :value="c.id" :label="c.name + ' · ' + c.domain" :disabled="cids.length >= 3 && !cids.includes(c.id)"/>
         </el-select>
+        <range-picker v-if="tab !== 'price'" v-model="range" @update:model-value="onRangeChange"/>
         <template v-if="tab === 'price' && data">
           <span class="muted">商品 {{ data.product_count }} · 有变动 {{ data.changed_count }} · 价格监测 {{ data.price_monitor?.interval_min ?? '-' }} 分钟<span v-if="coolingCount"> · 限流冷却 {{ coolingCount }} 店</span></span>
         </template>
-        <span v-else-if="tab === 'reviews' && review" class="muted">商品 {{ review.product_count }} · 采样 {{ review.points.length }} 天</span>
-        <span v-else-if="tab === 'ads' && ads" class="muted">窗口内广告 {{ ads.ad_count }} 条 · 采样 {{ ads.points.length }} 天</span>
+        <span v-else-if="tab === 'reviews' && review" class="muted">已选 {{ reviewSeries.length }} 个竞品 · 商品 {{ review.product_count }} · 日期 {{ reviewChart ? reviewChart.first + ' ~ ' + reviewChart.last : '—' }}</span>
+        <span v-else-if="tab === 'ads' && ads" class="muted">已选 {{ adSeries.length }} 个竞品 · 窗口内广告 {{ ads.ad_count }} 条</span>
         <el-button size="small" text @click="loadTrend">刷新</el-button>
       </div>
     </div>
@@ -1851,21 +4427,25 @@ const P13 = {
     </template>
 
     <template v-else-if="tab === 'reviews'">
-      <div v-if="review && review.points.length" class="panel">
-        <svg v-if="reviewChart" :viewBox="'0 0 ' + reviewChart.W + ' ' + reviewChart.H" class="trend-chart">
+      <div v-if="reviewChart" class="panel">
+        <svg :viewBox="'0 0 ' + reviewChart.W + ' ' + reviewChart.H" class="trend-chart">
           <line v-for="(g, gi) in reviewChart.grid" :key="'rg' + gi" :x1="reviewChart.padX" :x2="reviewChart.W - reviewChart.padX" :y1="g.y" :y2="g.y" class="grid"/>
           <text v-for="(g, gi) in reviewChart.grid" :key="'rgt' + gi" :x="6" :y="g.y + 4" class="axis">{{ g.v }}</text>
-          <path :d="reviewChart.lines.review_count" class="price"/>
-          <circle v-for="(p, i) in reviewChart.pts" :key="i" :cx="reviewChart.x(p.t)" :cy="reviewChart.y(p.review_count)" r="3" class="dot"/>
-          <text :x="reviewChart.padX" :y="reviewChart.H - 6" class="axis">{{ reviewChart.first.date }}</text>
-          <text :x="reviewChart.W - reviewChart.padX" :y="reviewChart.H - 6" text-anchor="end" class="axis">{{ reviewChart.last.date }}</text>
+          <path v-for="(ln, li) in reviewChart.lines" :key="'rl' + li" :d="ln.d" fill="none" :stroke="ln.color" stroke-width="2"/>
+          <text :x="reviewChart.padX" :y="reviewChart.H - 6" class="axis">{{ reviewChart.first }}</text>
+          <text :x="reviewChart.W - reviewChart.padX" :y="reviewChart.H - 6" text-anchor="end" class="axis">{{ reviewChart.last }}</text>
         </svg>
-        <div class="legend"><span class="lg price"></span>评论数（同日同商品取最新快照）</div>
-        <el-table :data="review.points" size="small" max-height="220">
-          <el-table-column prop="date" label="日期" width="110"/>
-          <el-table-column prop="review_count" label="评论数" width="100"/>
-          <el-table-column label="平均评分" width="100"><template #default="{row}">{{ row.avg_rating ?? '—' }}</template></el-table-column>
-          <el-table-column prop="products" label="商品数" width="80"/>
+        <div class="legend">
+          <span v-for="(ln, li) in reviewChart.lines" :key="'rl' + li" style="margin-right:14px">
+            <span class="lg" :style="{background: ln.color}"></span>{{ ln.name }}
+          </span>
+        </div>
+        <el-table :data="reviewSummary" size="small">
+          <el-table-column prop="name" label="竞品" min-width="160"/>
+          <el-table-column prop="days" label="采样天数" width="100"/>
+          <el-table-column prop="last" label="最新评论数" width="110"/>
+          <el-table-column prop="rating" label="最新平均评分" width="120"/>
+          <el-table-column prop="products" label="覆盖商品" width="100"/>
         </el-table>
       </div>
       <div v-else-if="review" class="panel muted">暂无评论快照：VOC 定时任务产生数据后展示。</div>
@@ -1873,22 +4453,25 @@ const P13 = {
     </template>
 
     <template v-else>
-      <div v-if="ads && ads.points.length" class="panel">
-        <svg v-if="adChart" :viewBox="'0 0 ' + adChart.W + ' ' + adChart.H" class="trend-chart">
+      <div v-if="adChart" class="panel">
+        <svg :viewBox="'0 0 ' + adChart.W + ' ' + adChart.H" class="trend-chart">
           <line v-for="(g, gi) in adChart.grid" :key="'ag' + gi" :x1="adChart.padX" :x2="adChart.W - adChart.padX" :y1="g.y" :y2="g.y" class="grid"/>
           <text v-for="(g, gi) in adChart.grid" :key="'agt' + gi" :x="6" :y="g.y + 4" class="axis">{{ g.v }}</text>
-          <path :d="adChart.lines.ads" fill="none" stroke="#4e6ef2" stroke-width="2"/>
-          <path v-if="adChart.lines.new_ads" :d="adChart.lines.new_ads" fill="none" stroke="#d29922" stroke-width="2" stroke-dasharray="4 3"/>
-          <circle v-for="(p, i) in adChart.pts" :key="i" :cx="adChart.x(p.t)" :cy="adChart.y(p.ads)" r="3" class="dot"/>
-          <text :x="adChart.padX" :y="adChart.H - 6" class="axis">{{ adChart.first.date }}</text>
-          <text :x="adChart.W - adChart.padX" :y="adChart.H - 6" text-anchor="end" class="axis">{{ adChart.last.date }}</text>
+          <path v-for="(ln, li) in adChart.lines" :key="'al' + li" :d="ln.d" fill="none" :stroke="ln.color" stroke-width="2"/>
+          <text :x="adChart.padX" :y="adChart.H - 6" class="axis">{{ adChart.first }}</text>
+          <text :x="adChart.W - adChart.padX" :y="adChart.H - 6" text-anchor="end" class="axis">{{ adChart.last }}</text>
         </svg>
-        <div class="legend"><span class="lg price"></span>在投广告 <span class="lg cmp"></span>当日新增</div>
-        <el-table :data="ads.points" size="small" max-height="220">
-          <el-table-column prop="date" label="日期" width="110"/>
-          <el-table-column prop="ads" label="在投" width="80"/>
-          <el-table-column prop="new_ads" label="新增" width="80"/>
-          <el-table-column prop="cumulative_ads" label="窗口内累计" width="110"/>
+        <div class="legend">
+          <span v-for="(ln, li) in adChart.lines" :key="'al' + li" style="margin-right:14px">
+            <span class="lg" :style="{background: ln.color}"></span>{{ ln.name }}
+          </span>
+        </div>
+        <el-table :data="adsSummary" size="small">
+          <el-table-column prop="name" label="竞品" min-width="160"/>
+          <el-table-column prop="days" label="采样天数" width="100"/>
+          <el-table-column prop="ads" label="最新在投" width="100"/>
+          <el-table-column prop="new_ads" label="最新新增" width="100"/>
+          <el-table-column prop="cumulative" label="窗口累计" width="100"/>
         </el-table>
       </div>
       <div v-else-if="ads" class="panel muted">暂无广告快照：导入 ATC CSV 或配置 Meta Ad Library 后产生数据点。</div>
@@ -1955,23 +4538,65 @@ const P10 = {
     const items = ref([]);
     const loading = ref(false);
     const syncing = ref(false);
-    const q = ref('');
-    const pageData = ref({ total: 0, limit: 100, offset: 0 });
+    const q = ref(qGet("p10_q"));
+    const categorySel = ref(qList("p10_cat"));
+    const sort = ref(qGet("p10_sort", "popularity") || "popularity");
+    const order = ref(qGet("p10_order", "desc") || "desc");
+    const linked = ref(qGet("p10_linked", ""));
+    const page = ref(1);
+    const size = ref(qNum("p10_size", 20));
+    const categories = ref([]);
+    const pageData = ref({ total: 0, limit: 20, offset: 0, linked_count: 0, categories: [] });
     const detail = ref(null);
+    const syncUrl = () => qSet({
+      p10_q: q.value.trim(), p10_cat: categorySel.value.join(","), p10_sort: sort.value, p10_order: order.value,
+      p10_linked: linked.value, p10_size: size.value !== 20 ? size.value : "",
+    });
     const load = async () => {
       loading.value = true;
       try {
+        const p = new URLSearchParams({
+          limit: String(size.value),
+          offset: String((page.value - 1) * size.value),
+          sort: sort.value,
+          order: order.value,
+        });
+        if (q.value.trim()) p.set("q", q.value.trim());
+        if (categorySel.value.length) p.set("category", categorySel.value.join(","));
+        if (linked.value) p.set("linked", linked.value);
         const [s, list] = await Promise.all([
           api.get('/api/industry/summary'),
-          api.get(`/api/industry/${props.industry}?limit=100&q=${encodeURIComponent(q.value)}`),
+          api.get(`/api/industry/${props.industry}?` + p.toString()),
         ]);
         const found = (s.industries || []).find((x) => x.industry === props.industry) || {};
         meta.value = { ...(list.industry || {}), ...found };
         items.value = list.items || [];
         pageData.value = list;
+        categories.value = list.categories || [];
       } catch { ElMessage.error('行业数据加载失败'); }
       finally { loading.value = false; }
     };
+    const apply = () => { page.value = 1; syncUrl(); load(); };
+    const toggleOrder = () => { order.value = order.value === "desc" ? "asc" : "desc"; apply(); };
+    const chips = computed(() => {
+      const out = [];
+      if (q.value.trim()) out.push({ key: "q", label: "关键词：" + q.value.trim() });
+      if (categorySel.value.length) out.push({ key: "cat", label: "品类：" + categorySel.value.join(" / ") });
+      if (linked.value) out.push({ key: "linked", label: linked.value === "linked" ? "仅已关联竞品" : "仅未关联" });
+      return out;
+    });
+    const removeChip = (key) => {
+      if (key === "q") q.value = "";
+      else if (key === "cat") categorySel.value = [];
+      else if (key === "linked") linked.value = "";
+      apply();
+    };
+    const resetFilters = () => {
+      q.value = ""; categorySel.value = []; linked.value = "";
+      sort.value = "popularity"; order.value = "desc"; apply();
+    };
+    const setPage = (v) => { page.value = v; load(); };
+    const setSize = (v) => { size.value = v; page.value = 1; syncUrl(); load(); };
     const sync = async () => {
       syncing.value = true;
       try {
@@ -2011,7 +4636,8 @@ const P10 = {
     const fmtPrice = (min, max, cur) => (min == null && max == null ? '-' : `${cur || 'USD'} ${min ?? '-'} ~ ${max ?? '-'}`);
     const openUrl = (u) => { if (u) window.open(u, '_blank'); };
     onMounted(load);
-    return { meta, items, loading, syncing, q, pageData, detail, load, sync, metaEntries, compDetail, matchList, linking, openDetail, closeDetail, findMatches, linkTo, fmtPrice, openUrl };
+    return { meta, items, loading, syncing, q, pageData, detail, load, sync, metaEntries, compDetail, matchList, linking, openDetail, closeDetail, findMatches, linkTo, fmtPrice, openUrl,
+      categorySel, categories, sort, order, linked, page, size, apply, toggleOrder, chips, removeChip, resetFilters, setPage, setSize };
   },
   template: `
   <div>
@@ -2019,19 +4645,39 @@ const P10 = {
     <el-alert :type="meta.status === 'active' ? 'success' : 'info'" :closable="false" show-icon
       :title="(meta.phase || '') + ' · ' + (meta.description || '')"
       :description="meta.status === 'active' ? '数据来源：' + ((meta.sources || []).map(s => s.name + '×' + s.count).join('，') || '-') + (meta.last_sync ? '；最近同步 ' + meta.last_sync.slice(0, 16).replace('T', ' ') : '') : '骨架状态：点击「同步数据」从快照 feed / 官方 API 采集首批数据'"/>
-    <div style="margin:12px 0;display:flex;gap:8px;align-items:center">
-      <el-input v-model="q" placeholder="搜索名称 / 厂商 / 品类" style="width:240px" clearable @keyup.enter="load"/>
-      <el-button type="primary" @click="load">查询</el-button>
-      <el-button type="success" :loading="syncing" @click="sync">同步数据</el-button>
-      <el-tag v-for="f in (meta.focus || [])" :key="f" size="small" effect="plain">{{ f }}</el-tag>
+    <div class="panel" style="margin:12px 0">
+      <h3>筛选条件（关键词 / 品类多选 / 关联状态 / 排序）</h3>
+      <div class="filter-bar">
+        <el-input v-model="q" placeholder="搜索名称 / 厂商 / 品类" style="width:240px" clearable @change="apply" @keyup.enter="apply"/>
+        <el-select v-model="categorySel" multiple collapse-tags collapse-tags-tooltip clearable placeholder="全部品类（可多选）" style="width:230px" :disabled="!categories.length" @change="apply">
+          <el-option v-for="c in categories" :key="c" :label="c" :value="c"/>
+        </el-select>
+        <el-select v-model="linked" placeholder="关联状态" clearable style="width:150px" @change="apply">
+          <el-option label="全部" value=""/>
+          <el-option label="仅已关联竞品" value="linked"/>
+          <el-option label="仅未关联" value="unlinked"/>
+        </el-select>
+        <el-select v-model="sort" style="width:140px" @change="apply">
+          <el-option label="按热度" value="popularity"/>
+          <el-option label="按评分" value="rating"/>
+          <el-option label="按评论/下载" value="reviews"/>
+          <el-option label="按价格" value="price"/>
+          <el-option label="按名称" value="name"/>
+        </el-select>
+        <el-button size="small" @click="toggleOrder">{{ order === 'desc' ? '降序 ↓' : '升序 ↑' }}</el-button>
+        <el-button type="primary" @click="apply">查询</el-button>
+        <el-button type="success" :loading="syncing" @click="sync">同步数据</el-button>
+        <el-tag v-for="f in (meta.focus || [])" :key="f" size="small" effect="plain">{{ f }}</el-tag>
+      </div>
+      <filter-chips :items="chips" :total="pageData.total" @remove="removeChip" @clear="resetFilters"/>
     </div>
     <div class="stat-grid">
-      <div class="stat-card"><div class="label">实体数</div><div class="num">{{ meta.total || 0 }}</div></div>
-      <div class="stat-card"><div class="label">厂商数</div><div class="num">{{ meta.vendor_count || 0 }}</div></div>
-      <div class="stat-card"><div class="label">平均评分</div><div class="num">{{ meta.avg_rating != null ? meta.avg_rating : '-' }}</div></div>
-      <div class="stat-card"><div class="label">状态</div><div class="num">{{ meta.status === 'active' ? '已接入' : '骨架' }}</div></div>
+      <div class="stat-card"><div class="label">实体数（全量）</div><div class="num">{{ meta.total || 0 }}</div></div>
+      <div class="stat-card"><div class="label">当前筛选命中</div><div class="num">{{ pageData.total || 0 }}</div></div>
+      <div class="stat-card clickable" :class="{active: linked==='linked'}" @click="linked = linked==='linked' ? '' : 'linked'; apply()"><div class="label">已关联竞品</div><div class="num" style="color:#3fb950">{{ pageData.linked_count || 0 }}</div></div>
+      <div class="stat-card"><div class="label">厂商数 / 平均评分</div><div class="num">{{ meta.vendor_count || 0 }} <span style="font-size:13px" class="muted">/ {{ meta.avg_rating != null ? meta.avg_rating : '-' }}</span></div></div>
     </div>
-    <el-empty v-if="!loading && !items.length" description="尚无数据：点击「同步数据」采集首批情报"/>
+    <el-empty v-if="!loading && !items.length" description="没有符合条件的数据：清空筛选，或点击「同步数据」采集首批情报"/>
     <el-table v-else :data="items" v-loading="loading" size="small" @row-click="openDetail" highlight-current-row style="cursor:pointer">
       <el-table-column prop="name" label="名称" min-width="220">
         <template #default="{row}"><span>{{ row.name }}</span></template>
@@ -2045,7 +4691,11 @@ const P10 = {
       <el-table-column prop="rating" label="评分" width="70"><template #default="{row}">{{ row.rating != null ? row.rating : '-' }}</template></el-table-column>
       <el-table-column prop="review_count" label="评论/下载" width="90"/>
       <el-table-column prop="popularity" label="热度" width="80"><template #default="{row}">{{ row.popularity != null ? row.popularity : '-' }}</template></el-table-column>
-      <el-table-column prop="source" label="来源" width="160"/>
+      <el-table-column label="竞品关联" width="100"><template #default="{row}">
+        <el-tag v-if="row.competitor_id" size="small" type="success">已关联</el-tag>
+        <span v-else class="muted">未关联</span>
+      </template></el-table-column>
+      <el-table-column prop="source" label="来源" width="150"/>
       <el-table-column label="操作" width="110" fixed="right">
         <template #default="{row}">
           <el-button v-if="row.url" size="small" link type="primary" @click.stop="openUrl(row.url)">官网</el-button>
@@ -2053,6 +4703,7 @@ const P10 = {
         </template>
       </el-table-column>
     </el-table>
+    <pager :total="pageData.total || 0" :page="page" :size="size" :sizes="[20, 50, 100]" @update:page="setPage" @update:size="setSize"/>
     <el-drawer :model-value="!!detail" :title="detail ? detail.name : ''" size="460px" @update:model-value="(v) => { if (!v) closeDetail(); }" @close="closeDetail">
       <template v-if="detail">
         <p class="muted">{{ detail.description || '（无描述）' }}</p>
@@ -2108,6 +4759,6 @@ const P10 = {
 };
 
 for (const [k, v] of Object.entries(ElementPlusIconsVue)) app.component(k, v);
-for (const [k, v] of Object.entries({ P01, P02, P03, P04, P05, P06, P07, P08, P09, P10, P13, Console, P00Arch })) app.component(k, v);
+for (const [k, v] of Object.entries({ ScopeBar, Desk, P01, P02, P03, P04, P05, P06, P07, P08, P09, P10, P13, Console, P00Arch, RangePicker, FilterChips, Pager, BarChart, DualAxisChart })) app.component(k, v);
 app.use(ElementPlus);
 app.mount("#app");

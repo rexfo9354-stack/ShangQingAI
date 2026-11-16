@@ -11,11 +11,14 @@ from sqlalchemy.orm import Session
 
 from app.crawler.competitor_store import ensure_competitor_ready_for_crawl, upsert_competitor_by_domain
 from app.crawler.discovery import assess_domain, discover
+from app.crawler.discovery_suggest import suggest_sites
+from app.crawler.nonshopify import crawl_non_shopify_store
 from app.crawler.shopify import analyze_shopify_store_catalog, crawl_shopify_store, sync_shopify_store_prices
 from app.crawler.site_url import normalize_competitor_site
 from app.crawler.web import crawl_competitor_seo
+from app.services.crawl_guard import clear_crawling, try_mark_crawling
 from app.db import get_db
-from app.models.competitor import Competitor
+from app.models.competitor import Competitor, Store
 
 router = APIRouter()
 log = logging.getLogger(__name__)
@@ -31,6 +34,12 @@ class CompetitorIn(BaseModel):
 class DiscoverIn(BaseModel):
     market: str = ""
     seeds: list[str] = []
+
+
+class SuggestIn(BaseModel):
+    keyword: str = ""
+    market: str = ""
+    site_type: str = ""
 
 
 class StoreUrlIn(BaseModel):
@@ -69,6 +78,12 @@ def discover_competitors(body: DiscoverIn, db: Session = Depends(get_db)):
     return discover(db, market_query=body.market, seeds=body.seeds)
 
 
+@router.post("/discovery/suggest")
+def discovery_suggest(body: SuggestIn):
+    """关键词 → 翻译 → 全网检索 → 候选站点（只返回候选，不写库）。"""
+    return suggest_sites(body.keyword, market=body.market, site_type=body.site_type)
+
+
 @router.post("/shopify/catalog-preview")
 def shopify_catalog_preview(body: StoreUrlIn):
     """分析网址：Shopify 一级分类（collections）与各分类 SKU 数 + product_type 分布。"""
@@ -104,10 +119,17 @@ def crawl(
     try:
         comp = ensure_competitor_ready_for_crawl(db, comp)
         if not comp.is_shopify or not comp.stores:
-            raise HTTPException(
-                400,
-                "未识别到 Shopify 店铺 · 请检查网址（如 www 与根域名）或稍后重试",
-            )
+            # 非 Shopify：走分类页 / sitemap + JSON-LD 通用采集
+            store = db.scalar(select(Store).where(Store.competitor_id == comp.id))
+            guard_id = store.id if store is not None else -comp.id
+            key = (store.url if store is not None else "") or comp.homepage_url or comp.domain
+            if not try_mark_crawling(guard_id):
+                raise HTTPException(409, f"{key} 正在采集中，请等待本次采集完成")
+            try:
+                result = crawl_non_shopify_store(db, comp, max_products=max(0, int(max_products or 0)))
+            finally:
+                clear_crawling(guard_id)
+            return {"competitor": comp.name, "domain": comp.domain, "results": {key: result}}
         handles = [h.strip() for h in (collection_handles or "").split(",") if h.strip()]
         title_map: dict[str, str] = {}
         if collection_titles:
@@ -122,16 +144,25 @@ def crawl(
         results = {}
         for s in list(comp.stores):
             key = s.url or comp.homepage_url or str(s.id)
-            results[key] = crawl_shopify_store(
-                db,
-                s,
-                max_products=max(0, int(max_products or 0)),
-                fetch_reviews=fetch_reviews,
-                review_max_pages=review_max_pages,
-                catalog_category=catalog_category,
-                collection_handles=handles or None,
-                collection_titles=title_map or None,
-            )
+            # 同步采集可能持续数分钟：重复点击会并发写同一批商品（UNIQUE 冲突），直接拒绝
+            if not try_mark_crawling(s.id):
+                raise HTTPException(
+                    409,
+                    f"{key} 正在采集中，请等待本次采集完成（全店采集可能需要数分钟）",
+                )
+            try:
+                results[key] = crawl_shopify_store(
+                    db,
+                    s,
+                    max_products=max(0, int(max_products or 0)),
+                    fetch_reviews=fetch_reviews,
+                    review_max_pages=review_max_pages,
+                    catalog_category=catalog_category,
+                    collection_handles=handles or None,
+                    collection_titles=title_map or None,
+                )
+            finally:
+                clear_crawling(s.id)
         return {"competitor": comp.name, "domain": comp.domain, "results": results}
     except HTTPException:
         raise

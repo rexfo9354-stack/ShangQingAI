@@ -31,6 +31,9 @@ if _db_url.startswith("sqlite"):
         cursor.execute("PRAGMA busy_timeout=60000")
         cursor.execute("PRAGMA synchronous=NORMAL")
         cursor.execute("PRAGMA foreign_keys=ON")
+        # 32MB 页缓存（负号是页数×1024），SQLite 默认约 8MB
+        cursor.execute("PRAGMA cache_size=-32000")
+        cursor.execute("PRAGMA temp_store=MEMORY")
         cursor.close()
 
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
@@ -125,8 +128,12 @@ def get_db() -> Session:
         db.close()
 
 
-def commit_with_retry(session: Session, *, attempts: int = 12) -> None:
-    """SQLite 并发写时重试 commit，避免 database is locked。"""
+def commit_with_retry(session: Session, *, attempts: int = 12, replay=None) -> None:
+    """SQLite 并发写时重试 commit。
+
+    rollback 会丢弃待提交对象，因此重试必须配合 replay 重建数据；
+    未提供 replay 时遇到锁立即抛出，交由调用方按失败记账，避免「提交成功但什么都没写」。
+    """
     last: Exception | None = None
     for i in range(max(1, attempts)):
         try:
@@ -138,6 +145,9 @@ def commit_with_retry(session: Session, *, attempts: int = 12) -> None:
             msg = str(exc).lower()
             if "locked" not in msg and "busy" not in msg:
                 raise
+            if replay is None:
+                raise
+            replay()
             time.sleep(min(2.5, 0.15 * (i + 1)))
     if last:
         raise last

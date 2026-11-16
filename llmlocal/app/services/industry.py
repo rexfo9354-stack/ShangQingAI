@@ -91,15 +91,26 @@ def page(
     category: str = "",
     limit: int = 50,
     offset: int = 0,
+    sort: str = "popularity",
+    order: str = "desc",
+    linked: str = "",
 ) -> dict[str, Any]:
+    """行业实体分页列表：搜索 / 分类（可多选，逗号分隔）/ 关联状态 / 排序。
+
+    默认排序保持「热度 → 评论量 → 名称」，与既有行为一致。
+    """
     if industry not in INDUSTRIES:
         raise ValueError(f"未知行业 {industry}，可选 {list(INDUSTRIES)}")
     stmt = select(IndustryEntity).where(
         IndustryEntity.industry == industry, IndustryEntity.status == "active"
     )
-    if category:
-        stmt = stmt.where(IndustryEntity.category == category)
     rows = list(session.scalars(stmt).all())
+    categories = sorted({r.category for r in rows if r.category})
+    linked_count = sum(1 for r in rows if r.competitor_id is not None)
+
+    cats = [c.strip() for c in (category or "").split(",") if c.strip()]
+    if cats:
+        rows = [r for r in rows if r.category in cats]
     if q:
         needle = q.strip().lower()
         rows = [
@@ -108,7 +119,19 @@ def page(
             or needle in (r.vendor or "").lower()
             or needle in (r.category or "").lower()
         ]
-    rows.sort(key=lambda r: (-(r.popularity or 0), -(r.review_count or 0), r.name))
+    if linked == "linked":
+        rows = [r for r in rows if r.competitor_id is not None]
+    elif linked == "unlinked":
+        rows = [r for r in rows if r.competitor_id is None]
+
+    sort_key = {
+        "popularity": lambda r: (r.popularity or 0, r.review_count or 0),
+        "rating": lambda r: (r.rating or 0, r.review_count or 0),
+        "reviews": lambda r: (r.review_count or 0, r.popularity or 0),
+        "price": lambda r: (r.price_min if r.price_min is not None else 1e12),
+        "name": lambda r: (r.name or "").lower(),
+    }.get(sort, lambda r: (r.popularity or 0, r.review_count or 0))
+    rows.sort(key=sort_key, reverse=(order != "asc"))
     total = len(rows)
     offset = max(0, offset)
     limit = max(1, min(limit, 200))
@@ -117,6 +140,8 @@ def page(
         "total": total,
         "offset": offset,
         "limit": limit,
+        "categories": categories,
+        "linked_count": linked_count,
         "items": [r.as_dict() for r in rows[offset:offset + limit]],
     }
 
