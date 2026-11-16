@@ -1,4 +1,4 @@
-/* ===== 竞品雷达 · Side Panel 逻辑 ===== */
+/* ===== 商擎 AI · Side Panel 逻辑 ===== */
 const STORAGE_KEY = 'competitor-radar-mvp-v1';
 const UNCategorized_ID = 'cat-uncategorized';
 const DEFAULT_CATEGORIES = [
@@ -180,25 +180,41 @@ function isAgentDemoUrl(url) {
   }
 }
 
+/** 主控制台首页（根路径 / index.html）同样视为本地 Agent 控制台 */
+function isLocalConsoleUrl(url) {
+  try {
+    const u = new URL(url);
+    const local = u.hostname === '127.0.0.1' || u.hostname === 'localhost';
+    if (!local || (u.port !== '5559' && u.port !== '8000')) return false;
+    return /^\/(index\.html)?$/i.test(u.pathname);
+  } catch (_) {
+    return false;
+  }
+}
+
+function isAgentConsoleUrl(url) {
+  return isAgentDemoUrl(url) || isLocalConsoleUrl(url);
+}
+
 /** 任意窗口里已打开的 Agent demo 标签（不必是当前激活页） */
 let agentDemoTab = null;
 
 async function refreshAgentDemoTab() {
   if (!isExt) {
-    agentDemoTab = isAgentDemoUrl(currentTab.url)
+    agentDemoTab = isAgentConsoleUrl(currentTab.url)
       ? { tabId: currentTab.tabId, url: currentTab.url, title: currentTab.title, isActive: true }
       : null;
     return agentDemoTab;
   }
   try {
     const tabs = await chrome.tabs.query({ url: AGENT_DEMO_TAB_PATTERNS });
-    const hit = tabs.find(t => isAgentDemoUrl(t.url));
+    const hit = tabs.find(t => isAgentConsoleUrl(t.url));
     const [active] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
     agentDemoTab = hit
       ? {
           tabId: hit.id,
           url: hit.url || '',
-          title: hit.title || '竞品雷达 · AI 商业情报控制台',
+          title: hit.title || '商擎 AI · AI 商业情报控制台',
           isActive: hit.id === active?.id
         }
       : null;
@@ -209,7 +225,7 @@ async function refreshAgentDemoTab() {
 }
 
 function getAgentDemoContext() {
-  if (currentTab.isAgentDemo || isAgentDemoUrl(currentTab.url)) {
+  if (currentTab.isAgentDemo || isAgentConsoleUrl(currentTab.url)) {
     return {
       tabId: currentTab.tabId,
       url: currentTab.url,
@@ -262,14 +278,14 @@ function maybeAutoSwitchAdsTab() {
     return;
   }
   const showingAtcInAd = adViewOn && document.getElementById('adAtcCtxBar')?.style.display !== 'none';
-  if (showingAtcInAd && !isAgentDemoUrl(currentTab.url) && !currentTab.isAgentDemo) {
+  if (showingAtcInAd && !isAgentConsoleUrl(currentTab.url) && !currentTab.isAgentDemo) {
     switchView('collect');
   }
 }
 
 function renderAdDetectView() {
   const onAtc = isOnAtcTab();
-  const onAgentDemo = hasAgentDemoAvailable() && (currentTab.isAgentDemo || isAgentDemoUrl(currentTab.url));
+  const onAgentDemo = hasAgentDemoAvailable() && (currentTab.isAgentDemo || isAgentConsoleUrl(currentTab.url));
   const adAtcCtx = document.getElementById('adAtcCtxBar');
   const atcPanel = document.getElementById('atcPanel');
   const agentCtx = document.getElementById('adDetectCtxBar');
@@ -296,14 +312,19 @@ function renderAdDetectView() {
   }
 
   agentCtx.style.display = 'block';
-  document.getElementById('adDetectTitle').textContent = ctx.title || '竞品雷达 · AI 商业情报控制台';
+  document.getElementById('adDetectTitle').textContent = ctx.title || '商擎 AI · AI 商业情报控制台';
   document.getElementById('adDetectUrl').textContent = `Other\n${ctx.url || ''}`;
   const onActiveDemo = ctx.source === 'active' || ctx.isActive;
   const hint = document.getElementById('adDetectHint');
   if (hint) {
-    hint.textContent = onActiveDemo
-      ? '本地 Agent 控制台 · 请在本页点击「采集」（非商品页）'
-      : '控制台已在其他标签打开 · 请切换到该标签后点击「采集」';
+    const isDemo = isAgentDemoUrl(ctx.url || '');
+    hint.textContent = isDemo
+      ? (onActiveDemo
+        ? '本地 Agent 控制台 · 请在本页点击「采集」（非商品页）'
+        : '控制台已在其他标签打开 · 请切换到该标签后点击「采集」')
+      : (onActiveDemo
+        ? '已检测到本地控制台：广告快照请在「广告」页导入/写入；如需采集 ATC，请打开 Google Ads Transparency 广告主页再回到本面板'
+        : '控制台已在其他标签打开 · 请切到该标签的「广告」页，或打开 Google Ads Transparency 广告主页采集');
     hint.style.color = 'var(--cyan)';
   }
   if (focusBtn) focusBtn.style.display = onActiveDemo ? 'none' : 'block';
@@ -1068,7 +1089,7 @@ function renderCtxBarContent(scope) {
     : '';
   const reviewPart = currentTab.reviewSummary?.display ? ` · ${currentTab.reviewSummary.display}` : '';
   const srcNote = currentTab.source === 'last-valid' ? '（已自动切换到最近浏览的商品页）' : '';
-  const onAgentDemo = hasAgentDemoAvailable() && (currentTab.isAgentDemo || isAgentDemoUrl(currentTab.url));
+  const onAgentDemo = hasAgentDemoAvailable() && (currentTab.isAgentDemo || isAgentConsoleUrl(currentTab.url));
   const onAtc = !onAgentDemo && (currentTab.isAtc || isAtcUrl(currentTab.url));
   if (bar) bar.style.display = (scope === 'collect' && onAgentDemo) ? 'none' : 'block';
   const conf = currentTab.confidence || 0;
@@ -1238,7 +1259,7 @@ async function openSaveModal(type, preset) {
   pendingImage = preset?.imageData || null;
   pendingScreenshot = null;
 
-  const titles = { page: '分析产品页', text: '保存划选文字', image: '保存图片', screenshot: '保存截图' };
+  const titles = { page: '解析并保存商品', text: '保存划选文字', image: '保存图片', screenshot: '保存截图' };
   document.getElementById('modalTitle').textContent = titles[type] || '收藏到选品库';
 
   if (preset?.image) currentTab = { ...currentTab, image: preset.image };
@@ -1542,7 +1563,7 @@ function renderRecentCaptures() {
   const countEl = document.getElementById('recentCapturesCount');
   if (!store.captures.length) {
     if (countEl) countEl.textContent = '';
-    el.innerHTML = '<div class="empty"><div class="e-ico">📥</div>还没有采集记录<br><small style="font-size:9px;margin-top:4px;display:block">在商品页点击「分析产品页」或右键「收藏此页面到竞品雷达」</small></div>';
+    el.innerHTML = '<div class="empty"><div class="e-ico">📥</div>还没有采集记录<br><small style="font-size:9px;margin-top:4px;display:block">在商品页点击「解析并保存当前商品」，或右键「收藏此页面到商擎 AI」</small></div>';
     return;
   }
   if (countEl) countEl.textContent = `(${store.captures.length})`;
@@ -1559,7 +1580,7 @@ function renderRecentCaptures() {
       </div>
       <div class="cap-actions">
         <span class="cap-tag ${cls}">${lbl}</span>
-        <button type="button" class="cap-radar-btn ${inRadar ? 'on' : ''}" data-action="add-capture-to-radar" data-id="${c.id}" title="${inRadar ? '已在竞品雷达' : '加入竞品雷达'}" aria-label="加入竞品雷达">📡</button>
+        <button type="button" class="cap-radar-btn ${inRadar ? 'on' : ''}" data-action="add-capture-to-radar" data-id="${c.id}" title="${inRadar ? '已在商擎 AI' : '加入商擎 AI'}" aria-label="加入商擎 AI">📡</button>
         <button type="button" class="cap-delete-btn" data-action="delete-capture" data-id="${c.id}" title="删除采集" aria-label="删除采集">🗑</button>
       </div>
     </div>`;
@@ -1571,7 +1592,7 @@ async function deleteCapture(captureId, options = {}) {
   if (!c) return false;
   if (!options.skipConfirm) {
     const label = (c.title || c.url || '此采集').slice(0, 40);
-    if (!confirm(`确定删除「${label}」？\n\n将从最近采集、竞品雷达、Agent（P02/P03）及 demo 页一并移除。`)) return false;
+    if (!confirm(`确定删除「${label}」？\n\n将从最近采集、商擎 AI、Agent（P02/P03）及 demo 页一并移除。`)) return false;
   }
   const agentRes = await deleteCaptureFromAgent(captureId, { quiet: true });
   const archId = c.archiveId;
@@ -1618,7 +1639,7 @@ async function addCaptureToRadar(captureId, options = {}) {
     variant: c.variant
   }, { ...options, silent: true });
   const synced = await syncCaptureToAgent(c, { quiet: true });
-  toast(synced.ok ? '✓ 已加入竞品雷达 · 已入库 P02/P03' : '✓ 已加入雷达 · Agent 未连接');
+  toast(synced.ok ? '✓ 已加入商擎 AI · 已入库 P02/P03' : '✓ 已加入雷达 · Agent 未连接');
   return true;
 }
 
@@ -1631,7 +1652,7 @@ function addToMonitored(data, options = {}) {
   store.monitored = store.monitored || [];
   const urlKey = captureUrlKey(data.url);
   if (store.monitored.some(m => captureUrlKey(m.url) === urlKey)) {
-    if (!silent) toast('该页面已在竞品雷达');
+    if (!silent) toast('该页面已在商擎 AI');
     if (switchToRadar) switchView('radar');
     if (refreshRecent) renderRecentCaptures();
     return false;
@@ -1655,7 +1676,7 @@ function addToMonitored(data, options = {}) {
   renderRadar();
   if (refreshRecent) renderRecentCaptures();
   if (switchToRadar) switchView('radar');
-  if (!silent) toast('✓ 已加入竞品雷达');
+  if (!silent) toast('✓ 已加入商擎 AI');
   return true;
 }
 function showCaptureDetail(id) {
@@ -2196,7 +2217,7 @@ function exportReport() {
   const monitored = getMonitored();
   const monitoredHtml = monitored.length
     ? `<section style="margin-top:28px">
-        <h2 style="font-size:18px;margin:0 0 10px">竞品雷达监控</h2>
+        <h2 style="font-size:18px;margin:0 0 10px">商擎 AI 监控</h2>
         <table style="${reportTableStyle}">
           <tr>
             <th style="${reportHeadStyle}">产品</th>
@@ -2437,7 +2458,7 @@ function exportCapturesCsv() {
     .join('\r\n');
 
   const date = new Date().toISOString().slice(0, 10);
-  downloadBlob(csv, `竞品雷达-采集记录-${date}.csv`, 'text/csv');
+  downloadBlob(csv, `商擎 AI-采集记录-${date}.csv`, 'text/csv');
   const specCount = rows.length;
   toast(`✓ 已导出 ${specCount} 行（${store.captures.length} 条采集）`);
 }
@@ -2618,7 +2639,7 @@ async function switchView(v) {
   if (v === 'ad-detect') {
     await refreshAgentDemoTab();
     if (!hasAgentDemoAvailable() && !isOnAtcTab()) {
-      toast('请打开 Google Ads Transparency 或本地 Agent 控制台');
+      toast('请打开 Google Ads Transparency 广告主页，或本地控制台首页（127.0.0.1:5559）');
       v = 'collect';
     }
   }
@@ -2791,9 +2812,9 @@ async function monitorCurrent() {
   const cap = store.captures.find(c => c.url === data.url) || buildMinimalCaptureFromTab();
   const synced = await syncCaptureToAgent(cap, { quiet: true });
   if (synced.ok) {
-    toast(existed ? '✓ 已在雷达 · 已同步 P02/P03' : '✓ 已加入竞品雷达 · 已同步 P02/P03');
+    toast(existed ? '✓ 已在雷达 · 已同步 P02/P03' : '✓ 已加入商擎 AI · 已同步 P02/P03');
   } else if (!existed) {
-    toast('✓ 已加入竞品雷达 · Agent 未连接');
+    toast('✓ 已加入商擎 AI · Agent 未连接');
   }
 }
 function flip(el, name) {

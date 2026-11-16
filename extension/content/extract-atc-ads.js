@@ -49,15 +49,26 @@
   function pickExternalLanding(root, fallbackDomain) {
     if (!root) root = document;
     const links = root.querySelectorAll('a[href^="http"]');
+    const candidates = [];
     for (const a of links) {
       const href = a.href;
       if (/adstransparency\.google\.com/i.test(href)) continue;
       if (/google\.com\/(?:url|aclk|search)/i.test(href)) continue;
       if (/youtube\.com\/watch/i.test(href)) continue;
-      return href;
+      candidates.push(href);
     }
+    // 优先商品页/集合页，避免整站首页导致无法解析主推商品
+    const product = candidates.find((h) => /\/products\//i.test(h));
+    if (product) return product;
+    const collection = candidates.find((h) => /\/collections\//i.test(h));
+    if (collection) return collection;
+    if (candidates.length) return candidates[0];
     if (fallbackDomain) return `https://${fallbackDomain.replace(/^www\./, '')}/`;
     return '';
+  }
+
+  function isNoiseLine(line) {
+    return /^(verified|verification|已验证|已驗證)$/i.test(String(line || '').trim());
   }
 
   function inferAdvertiserName(root) {
@@ -161,8 +172,8 @@
     const scopedId = scopeKey(creativeId);
     const root = cardRoot(a);
     const text = (root.innerText || a.innerText || '').trim();
-    const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
-    const headline = lines.find((l) => l.length > 3 && !/^last shown|^first shown|^verified/i.test(l)) || lines[0] || '';
+    const lines = text.split('\n').map((l) => l.trim()).filter((l) => l && !isNoiseLine(l));
+    const headline = lines.find((l) => l.length > 3 && !/^last shown|^first shown/i.test(l)) || lines[0] || '';
     const body = lines.filter((l) => l !== headline).slice(0, 5).join(' · ');
     const dates = parseDates(text);
     const advLink = root.querySelector('a[href*="/advertiser/"]') || document.querySelector('a[href*="/advertiser/"]');
@@ -220,7 +231,8 @@
       const text = (node.innerText || '').trim();
       if (!text || text.length < 8) return;
       if (/^last shown|^first shown|^format|^platform/i.test(text)) return;
-      const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
+      const lines = text.split('\n').map((l) => l.trim()).filter((l) => l && !isNoiseLine(l));
+      if (!lines.length) return;
       const headline = lines[0] || '';
       const body = lines.slice(1, 4).join(' · ');
       addRecord({

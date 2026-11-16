@@ -1,10 +1,10 @@
-/* 竞品雷达 · Service Worker（MV3） */
+/* 商擎 AI · Service Worker（MV3） */
 importScripts('domain-lookup.js');
 
 const MENUS = [
-  { id: 'radar-save-page', title: '收藏此页面到竞品雷达', contexts: ['page', 'link'] },
-  { id: 'radar-save-selection', title: '把选中文字存入竞品雷达', contexts: ['selection'] },
-  { id: 'radar-save-image', title: '把这张图片存入竞品雷达', contexts: ['image'] }
+  { id: 'radar-save-page', title: '收藏此页面到商擎 AI', contexts: ['page', 'link'] },
+  { id: 'radar-save-selection', title: '把选中文字存入商擎 AI', contexts: ['selection'] },
+  { id: 'radar-save-image', title: '把这张图片存入商擎 AI', contexts: ['image'] }
 ];
 
 /** 最近一次有效的 http(s) 商品页标签，Side Panel 打开时 active 可能是 chrome:// */
@@ -917,7 +917,7 @@ async function getTabPageInfo(options = {}) {
 
   if (isAgentDemo) {
     return {
-      title: title || '竞品雷达 · AI 商业情报控制台',
+      title: title || '商擎 AI · AI 商业情报控制台',
       url,
       price: '',
       platform: 'Other',
@@ -1069,7 +1069,7 @@ async function registerAgentBridgeContentScript() {
       await chrome.scripting.registerContentScripts([spec]);
     }
   } catch (err) {
-    console.warn('[竞品雷达] registerAgentBridgeContentScript', err);
+    console.warn('[商擎 AI] registerAgentBridgeContentScript', err);
   }
 }
 

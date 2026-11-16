@@ -1,5 +1,5 @@
 /**
- * 竞品雷达 · 多策略商品信息提取
+ * 商擎 AI · 多策略商品信息提取
  * 不同站点 DOM/JSON 结构差异极大，采用「多源采集 + 置信度合并」而非单一选择器
  */
 (async function extractProductInfo() {

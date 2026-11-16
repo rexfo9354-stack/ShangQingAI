@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
-  "name": "竞品雷达",
-  "version": "1.5.33",
-  "description": "Shopify / Amazon / 1688 / Temu / Google Ads Transparency 竞品情报工作台：一键收藏、ATC 广告采集、跨站聚合档案与导出报告。",
-  "author": "Competitor Radar",
+  "name": "商擎 AI",
+  "version": "1.5.34",
+  "description": "商擎 AI · Shopify / Amazon / 1688 / Temu / Google Ads Transparency 竞品情报工作台：一键收藏、ATC 广告采集、跨站聚合档案与导出报告。",
+  "author": "Business Intelligence",
   "minimum_chrome_version": "116",
   "icons": {
     "16": "icons/icon16.png",
@@ -12,7 +12,7 @@
     "128": "icons/icon128.png"
   },
   "action": {
-    "default_title": "打开竞品雷达",
+    "default_title": "打开商擎 AI",
     "default_icon": {
       "16": "icons/icon16.png",
       "32": "icons/icon32.png",

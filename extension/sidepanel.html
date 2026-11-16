@@ -2,36 +2,40 @@
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
-<title>竞品雷达 · Side Panel</title>
-<link rel="stylesheet" href="sidepanel.css">
+<title>商擎 AI · 侧边栏</title>
+<link rel="stylesheet" href="sidepanel.css?v=1.5.34">
 </head>
 <body>
 <div class="app">
 
   <header class="header">
-    <div class="brand">
-      <div class="logo">
-        <svg viewBox="0 0 24 24" fill="none" stroke-width="2.5" stroke-linecap="round">
-          <circle cx="12" cy="12" r="2" fill="#0a0e27" stroke="#0a0e27"/>
-          <path d="M12 3v3M12 18v3M3 12h3M18 12h3" stroke="#0a0e27"/>
-          <circle cx="12" cy="12" r="6" opacity=".55" stroke="#0a0e27"/>
-        </svg>
+    <div class="header-main">
+      <div class="brand">
+        <div class="logo">
+          <svg viewBox="0 0 24 24" fill="none" stroke="#0a0e27" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 19V5"/>
+            <path d="M4 19h16"/>
+            <rect x="7" y="12" width="3" height="5" fill="#0a0e27" stroke="none"/>
+            <rect x="12" y="9" width="3" height="8" fill="#0a0e27" stroke="none"/>
+            <rect x="17" y="6" width="3" height="11" fill="#0a0e27" stroke="none"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <h1>商擎 AI</h1>
+          <small>BUSINESS INTELLIGENCE</small>
+        </div>
       </div>
-      <div class="brand-text">
-        <h1>竞品雷达</h1>
-        <small>竞品情报工作台</small>
+      <div class="header-actions">
+        <div class="live"><span class="dot"></span><span id="liveCount">0 收藏</span></div>
+        <button type="button" class="header-settings" id="btnHeaderSettings" data-action="switch-view" data-view="settings" title="设置" aria-label="设置"><span class="ico">⚙️</span></button>
       </div>
     </div>
     <nav class="nav nav-top" id="sideNav" aria-label="主导航">
-      <button class="nav-item on" data-v="collect" title="产品分析"><span class="ico">📥</span><span class="lbl">产品分析</span></button>
-      <button class="nav-item nav-ad-detect" data-v="ad-detect" id="navAdDetect" hidden title="投流分析"><span class="ico nav-ico-google" aria-hidden="true"><svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/><path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/><path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"/><path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"/></svg></span><span class="lbl">投流分析</span></button>
-      <button class="nav-item" data-v="archive" title="产品采集库"><span class="ico">📁</span><span class="lbl">产品采集库</span></button>
-      <button class="nav-item" data-v="radar" title="雷达"><span class="ico">📡</span><span class="lbl">雷达</span></button>
+      <button class="nav-item on" data-v="collect" title="产品分析"><span class="ico">📥</span><span class="lbl">采集</span></button>
+      <button class="nav-item nav-ad-detect" data-v="ad-detect" id="navAdDetect" hidden title="投流分析"><span class="ico nav-ico-google" aria-hidden="true"><svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/><path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/><path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"/><path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"/></svg></span><span class="lbl">投流</span></button>
+      <button class="nav-item" data-v="archive" title="产品采集库"><span class="ico">📁</span><span class="lbl">档案</span></button>
+      <button class="nav-item" data-v="radar" title="价格雷达"><span class="ico">📡</span><span class="lbl">雷达</span></button>
     </nav>
-    <div class="header-actions">
-      <div class="live"><span class="dot"></span><span id="liveCount">0 收藏</span></div>
-      <button type="button" class="header-settings" id="btnHeaderSettings" data-action="switch-view" data-view="settings" title="设置" aria-label="设置"><span class="ico">⚙️</span></button>
-    </div>
   </header>
 
   <main class="content">
@@ -75,6 +79,9 @@
 
     <!-- 采集 -->
     <section class="view on" id="view-collect">
+      <div class="flow-hint">
+        <span class="on">① 打开商品页</span><i>→</i><span>② 解析并保存</span><i>→</i><span>③ 同步 / 导出</span>
+      </div>
       <div class="ctx-bar" id="ctxBar">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
           <b>当前页面 <span style="font-weight:400;color:var(--cyan);font-size:8px">· 切标签自动同步</span></b>
@@ -88,7 +95,10 @@
       </div>
 
       <div class="entry-grid entry-grid--solo">
-        <button class="entry-btn" data-action="open-save-modal" data-type="page"><span class="e-ico">📄</span>分析产品页<small>解析并保存当前商品</small></button>
+        <button class="entry-btn entry-btn--primary" data-action="open-save-modal" data-type="page"><span class="e-ico">📄</span>解析并保存当前商品<small>自动带入标题 / 价格 / 变体 / 评价 / 品类</small></button>
+      </div>
+      <div class="quick-links">
+        <button class="link-btn" data-action="switch-view" data-view="archive">查看采集库 →</button>
       </div>
 
       <div class="recent-captures-section">
@@ -101,6 +111,7 @@
 
     <!-- 档案 -->
     <section class="view" id="view-archive">
+      <p class="view-intro">按品类归档已采集商品：先看总量与来源，再跨站聚合，最后同步到 Agent 或导出表格。</p>
       <div class="stats">
         <div class="stat cool"><div class="label">竞品档案</div><div class="value" id="statArchives">0</div></div>
         <div class="stat"><div class="label">来源 URL</div><div class="value" id="statUrls">0</div></div>
@@ -114,7 +125,7 @@
       <div class="sec-head">
         <span class="sec-title">跨站聚合档案</span>
         <div class="sec-head-actions">
-          <button class="link-btn" data-action="sync-captures-to-agent" title="写入本地 Agent 数据库，竞品雷达 P02/P03 可见">同步 Agent ↑</button>
+          <button class="link-btn" data-action="sync-captures-to-agent" title="写入本地 Agent 数据库，商擎 AI P02/P03 可见">同步 Agent ↑</button>
           <button class="link-btn" data-action="export-captures-csv" title="导出全部采集记录为 CSV，可用 Excel 打开">导出表格 ↓</button>
           <button class="link-btn" data-action="export-selected-archive-html" title="勾选品类批量导出；未勾选时导出当前选中的单条档案">导出 HTML</button>
           <button class="link-btn" data-action="switch-view" data-view="collect">产品分析 →</button>
@@ -125,11 +136,14 @@
 
     <!-- 雷达 -->
     <section class="view" id="view-radar">
+      <p class="view-intro">盯住重点竞品的价格与库存变化：先监控当前页，再在下方列表看趋势与提醒。</p>
       <div class="stats">
         <div class="stat"><div class="label">监控竞品</div><div class="value" id="statTotal">0</div></div>
         <div class="stat hot"><div class="label">24h 变化</div><div class="value" id="statHot">0</div></div>
         <div class="stat cool"><div class="label">降价提醒</div><div class="value" id="statCool">0</div></div>
       </div>
+
+      <button class="cta cta--primary" data-action="monitor-current">＋ 监控当前页面</button>
 
       <div class="alert-card" id="radarAlert" style="display:none"></div>
 
@@ -169,7 +183,6 @@
       </div>
       <div id="compList"></div>
 
-      <button class="cta" data-action="monitor-current">＋ 监控当前页面</button>
     </section>
 
     <!-- 提醒 -->
@@ -200,29 +213,43 @@
 
     <!-- 设置 -->
     <section class="view" id="view-settings">
-      <div class="set-row">
-        <div>自动检查频率<small>监控引擎轮询间隔（演示）</small></div>
-        <select id="freqSelect">
-          <option>6h</option>
-          <option selected>12h</option>
-          <option>24h</option>
-          <option>手动</option>
-        </select>
+      <p class="view-intro">按「监控 → 提醒 → 数据」三段配置，改动即时生效并随扩展本地保存。</p>
+
+      <div class="set-group">
+        <div class="set-group-title">监控与提醒</div>
+        <div class="set-row">
+          <div>自动检查频率<small>监控引擎轮询间隔（演示）</small></div>
+          <select id="freqSelect">
+            <option>6h</option>
+            <option selected>12h</option>
+            <option>24h</option>
+            <option>手动</option>
+          </select>
+        </div>
+        <div class="set-row">
+          <div>浏览器通知<small>重要变化推送</small></div>
+          <div class="toggle on" data-action="flip-toggle" data-name="通知"></div>
+        </div>
+        <div class="set-row">
+          <div>降价阈值<small>降幅 &gt; 5% 标记 HIGH</small></div>
+          <div class="toggle on" data-action="flip-toggle" data-name="降价阈值"></div>
+        </div>
       </div>
-      <div class="set-row">
-        <div>浏览器通知<small>重要变化推送</small></div>
-        <div class="toggle on" data-action="flip-toggle" data-name="通知"></div>
+
+      <div class="set-group">
+        <div class="set-group-title">数据</div>
+        <div class="set-row">
+          <div>本地数据存储<small>localStorage · 随扩展持久化</small></div>
+          <span class="pill">正常</span>
+        </div>
+        <button class="cta" style="margin-top:8px" data-action="export-captures-csv">📊 导出采集表格（CSV / Excel）</button>
       </div>
-      <div class="set-row">
-        <div>降价阈值<small>降幅 &gt; 5% 标记 HIGH</small></div>
-        <div class="toggle on" data-action="flip-toggle" data-name="降价阈值"></div>
+
+      <div class="set-group set-group--danger">
+        <div class="set-group-title">危险操作</div>
+        <div class="muted" style="font-size:9px;line-height:1.5;margin-bottom:8px">清空后本地采集、档案、雷达记录不可恢复，已同步到 Agent 的数据不受影响。</div>
+        <button class="cta" style="background:linear-gradient(90deg,#ff2d78,#ff5c3a);color:#fff" data-action="clear-all-data">清空本地数据</button>
       </div>
-      <div class="set-row">
-        <div>本地数据存储<small>localStorage · 随扩展持久化</small></div>
-        <span class="pill">正常</span>
-      </div>
-      <button class="cta" style="margin-top:10px" data-action="export-captures-csv">📊 导出采集表格（CSV / Excel）</button>
-      <button class="cta" style="background:linear-gradient(90deg,#ff2d78,#ff5c3a);color:#fff;margin-top:10px" data-action="clear-all-data">清空本地数据</button>
     </section>
 
   </main>

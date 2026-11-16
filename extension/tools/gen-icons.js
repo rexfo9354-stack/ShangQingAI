@@ -1,4 +1,4 @@
-// 生成竞品雷达扩展图标（纯 Node，无第三方依赖）
+// 生成商擎 AI 扩展图标（纯 Node，无第三方依赖）
 const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
