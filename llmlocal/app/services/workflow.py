@@ -1,10 +1,16 @@
 """工作流 checkpoint + 人工审批（Phase 4 · V2.0 §8）。
 
-最小改造：只在两条最痛链路插入 checkpoint，不重写 Agent / 采集链路：
+最小改造：只在最痛链路插入 checkpoint，不重写 Agent / 采集链路：
 - opportunity_generation：准备阶段只读预计算（preview_opportunities），
   审批通过才 persist_opportunities 落库（reject 丢弃）；
 - competitor_event_triage：准备阶段只读构造事件预览，审批通过才确认事件
-  （acknowledged），驳回则标记 ignored。
+  （acknowledged），驳回则标记 ignored；
+- voc_batch_analysis：准备阶段只统计待分析量，审批通过才执行分析；
+- connector_sync：准备阶段只读列出目标店铺与连接器状态，审批通过才执行采集写库
+  （Phase 5–8 Connector 链路）。
+报告生成链路不走本服务：由 LangGraph interrupt 实现（app/agents/graph.py
+run_analysis(require_approval=True) + resume_analysis），测试见
+test_rag_graph_tools.py。
 
 默认行为：WORKFLOW_APPROVAL_ENABLED=true 时进入 pending_approval；传
 require_approval=false 可直接直通（旧接口 /api/opportunities/generate 不经过本服务，
@@ -37,10 +43,12 @@ log = logging.getLogger(__name__)
 WORKFLOW_OPPORTUNITY = "opportunity_generation"
 WORKFLOW_EVENT_TRIAGE = "competitor_event_triage"
 WORKFLOW_VOC_ANALYSIS = "voc_batch_analysis"
+WORKFLOW_CONNECTOR_SYNC = "connector_sync"
 WORKFLOWS = {
     WORKFLOW_OPPORTUNITY: "机会生成（多源信号 → 机会候选，落库前审批）",
     WORKFLOW_EVENT_TRIAGE: "竞品事件处置（事件 → 确认/忽略，处置前审批）",
     WORKFLOW_VOC_ANALYSIS: "VOC 批量分析（待分析评论 → 主题/痛点，执行前审批）",
+    WORKFLOW_CONNECTOR_SYNC: "Connector 采集（目标店铺 → 商品落库，执行前审批）",
 }
 
 # 统一重试策略（§6.3 #4）：按错误类型区分可用重试次数，业务规则错误不重试
@@ -170,6 +178,18 @@ def _quality_gate(workflow: str, preview: dict[str, Any]) -> dict[str, Any]:
             "pending": pending,
         }
 
+    if workflow == WORKFLOW_CONNECTOR_SYNC:
+        stores = preview.get("stores") or []
+        ok = len(stores) > 0
+        return {
+            "ok": ok, "route": "apply" if ok else "supplement_data",
+            "reason": (
+                f"待同步店铺 {len(stores)} 家"
+                if ok else "该平台没有可同步的店铺，需先添加竞品/店铺"
+            ),
+            "stores": len(stores),
+        }
+
     return {"ok": True, "route": "apply", "reason": "该链路不设证据质量门"}
 
 
@@ -285,10 +305,57 @@ def _prepare_voc_analysis(session: Session, params: dict[str, Any]) -> tuple[dic
     return payload, summary
 
 
+def _prepare_connector_sync(session: Session, params: dict[str, Any]) -> tuple[dict[str, Any], str]:
+    """Connector 采集准备（Phase 5–8）：只读列出目标店铺与连接器状态，审批通过才同步。"""
+    from app.crawler.connectors import get_connector
+    from app.services.connector_sync import PLATFORMS, stores_for_platform
+
+    platform = str(params.get("platform") or "").strip().lower()
+    if platform not in PLATFORMS:
+        raise ValueError(f"未知平台 {platform or '(空)'}，可选 {list(PLATFORMS)}")
+    connector = get_connector(platform)
+    if not connector.enabled:
+        raise ValueError(f"{connector.label} 连接器未启用（CONNECTOR_{platform.upper()}_ENABLED=false）")
+
+    max_products = max(0, int(params.get("max_products") or 0))
+    store_id = params.get("store_id")
+    if store_id is not None:
+        store = session.get(Store, int(store_id))
+        if store is None:
+            raise ValueError(f"店铺 #{store_id} 不存在")
+        stores = [store]
+    else:
+        stores = stores_for_platform(session, platform)
+
+    rows = [
+        {
+            "store_id": s.id,
+            "url": s.url,
+            "competitor": s.competitor.name if s.competitor else "",
+            "last_crawl_at": s.last_crawl_at.isoformat() if s.last_crawl_at else None,
+            "product_count": len(s.products),
+        }
+        for s in stores
+    ]
+    summary = f"平台 {platform}：{len(rows)} 家店铺待同步（max_products={max_products or '不限'}）"
+    payload = {
+        "type": WORKFLOW_CONNECTOR_SYNC,
+        "summary": summary,
+        "platform": platform,
+        "connector": connector.label,
+        "max_products": max_products,
+        "store_id": store_id,
+        "stores": rows,
+        "note": "审批通过后才执行采集写库；驳回不发起任何网络请求与写入。",
+    }
+    return payload, summary
+
+
 _PREPARE = {
     WORKFLOW_OPPORTUNITY: _prepare_opportunity,
     WORKFLOW_EVENT_TRIAGE: _prepare_event,
     WORKFLOW_VOC_ANALYSIS: _prepare_voc_analysis,
+    WORKFLOW_CONNECTOR_SYNC: _prepare_connector_sync,
 }
 
 
@@ -310,6 +377,19 @@ def _apply(session: Session, workflow: str, params: dict[str, Any], preview: dic
             competitor_id=int(competitor_id) if competitor_id is not None else None,
         )
         return out
+
+    if workflow == WORKFLOW_CONNECTOR_SYNC:
+        from app.services.connector_sync import sync_platform, sync_store
+
+        platform = str(params.get("platform") or "").strip().lower()
+        max_products = max(0, int(params.get("max_products") or 0))
+        store_id = params.get("store_id")
+        if store_id is not None:
+            store = session.get(Store, int(store_id))
+            if store is None:
+                raise ValueError(f"店铺 #{store_id} 不存在")
+            return sync_store(session, store, platform, max_products=max_products)
+        return sync_platform(session, platform, max_products=max_products)
 
     event_id = int(params.get("event_id"))
     event = session.get(CompetitorEvent, event_id)

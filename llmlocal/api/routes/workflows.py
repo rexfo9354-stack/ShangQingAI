@@ -4,6 +4,7 @@ POST /api/workflows/runs                       启动工作流（默认停在待
 POST /api/workflows/opportunities/generate     机会生成工作流（可 require_approval=false 直通）
 POST /api/workflows/events/{event_id}/triage   竞品事件处置工作流
 POST /api/workflows/voc/analyze                 VOC 批量分析工作流（审批后才执行）
+POST /api/workflows/connectors/{platform}/sync Connector 采集工作流（审批后才执行采集写库）
 GET  /api/workflows/runs                       审批队列 / 运行记录
 GET  /api/workflows/runs/{run_id}              运行详情（含步骤审计）
 POST /api/workflows/runs/{run_id}/approve      审批通过 → 续跑写入
@@ -97,6 +98,25 @@ def analyze_voc(
         require_approval=require_approval,
         subject_type="competitor" if competitor_id is not None else "all",
         subject_id=competitor_id,
+    )
+
+
+@router.post("/workflows/connectors/{platform}/sync")
+def sync_connector(
+    platform: str,
+    store_id: int | None = None,
+    max_products: int | None = None,
+    require_approval: bool | None = None,
+    actor: str = "",
+    db: Session = Depends(get_db),
+):
+    """Connector 采集工作流：准备阶段只读列出目标店铺，审批通过后才执行采集写库。"""
+    return wf_svc.start_run(
+        db, wf_svc.WORKFLOW_CONNECTOR_SYNC,
+        params={"platform": platform, "store_id": store_id, "max_products": max_products},
+        require_approval=require_approval, actor=actor,
+        subject_type="store" if store_id is not None else "connector",
+        subject_id=store_id,
     )
 
 

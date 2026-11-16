@@ -61,7 +61,9 @@ WorkflowRun(prepare)  ── 只读预计算 ──▶ preview（候选分数 / 
 
 - 审批目前是**单用户操作**（无角色/租户；与 Phase 0 RBAC 结论一致），`actor` 为自由文本留痕；
 - 审批通过时按**当前数据重新计算**再落库（预览与落库间数据变动极小），未做快照锁定；
-- 尚未做 checkpoint 的链路：报告生成、Phase 5–8 Connector 采集；按「最痛链路优先」原则留待后续逐步插入同一引擎。
+- ~~尚未做 checkpoint 的链路：报告生成、Phase 5–8 Connector 采集~~（**2026-11-16 更新，两句均已过时**）：
+  - **报告生成**：已由 LangGraph interrupt 实现 HITL——`run_analysis(require_approval=True)` 停在报告确认断点，`resume_analysis(thread_id, approved)` 通过才执行 Report Agent（`app/agents/graph.py`、`POST /api/analyze/resume`），测试 `test_rag_graph_tools.py` 覆盖 pending/reject/approve 三态；
+  - **Connector 采集**：已接入本引擎第四条链路 `connector_sync`——prepare 只读列出目标店铺与连接器状态，质量门校验「无店铺 → supplement_data」「连接器未启用 / 未知平台 → prepare failed」，approve 后才执行 `sync_platform/sync_store` 采集写库（`POST /api/workflows/connectors/{platform}/sync`），测试 `test_phase4_checkpoint.py` 新增 6 用例（pending 只读 / approve 执行 / reject 不写 / 质量门 / 未启用 / 未知平台 / 单店参数）。
 
 ---
 

@@ -324,3 +324,105 @@ def test_runs_payload_filters_pending_queue(session):
     assert all_runs["count"] == 2
     assert wf_svc.WORKFLOW_OPPORTUNITY in all_runs["workflows"]
     assert session.scalar(select(WorkflowRun).where(WorkflowRun.status == "completed")) is not None
+
+
+# ---- Phase 5–8：Connector 采集工作流（checkpoint 补链路）----
+
+
+def _fake_sync_platform(calls):
+    def fake(session_, platform, *, max_products=0):
+        calls.append({"platform": platform, "max_products": max_products})
+        return {"platform": platform, "enabled": True, "stores": 1, "upserted": 3,
+                "failed": 0, "ok": True, "results": []}
+    return fake
+
+
+def test_connector_sync_pending_is_readonly(session, monkeypatch):
+    _seed(session, products=1, reviews_each=0)
+    calls: list[dict] = []
+    import app.services.connector_sync as cs
+
+    monkeypatch.setattr(cs, "sync_platform", _fake_sync_platform(calls))
+    run = wf_svc.start_run(
+        session, wf_svc.WORKFLOW_CONNECTOR_SYNC,
+        params={"platform": "shopify"}, require_approval=True,
+    )
+    assert run["status"] == "pending_approval"
+    assert run["preview"]["stores"][0]["store_id"] is not None
+    assert run["preview"]["quality"]["ok"] is True
+    assert calls == []                      # pending 期间不发起采集
+
+    out = wf_svc.approve(session, run["id"], actor="ops")
+    assert out["status"] == "completed"
+    assert out["result"]["upserted"] == 3
+    assert len(calls) == 1 and calls[0]["platform"] == "shopify"
+
+
+def test_connector_sync_reject_writes_nothing(session, monkeypatch):
+    _seed(session, products=1, reviews_each=0)
+    calls: list[dict] = []
+    import app.services.connector_sync as cs
+
+    monkeypatch.setattr(cs, "sync_platform", _fake_sync_platform(calls))
+    run = wf_svc.start_run(
+        session, wf_svc.WORKFLOW_CONNECTOR_SYNC,
+        params={"platform": "shopify"}, require_approval=True,
+    )
+    out = wf_svc.reject(session, run["id"], actor="ops", note="暂不同步")
+    assert out["status"] == "rejected"
+    assert calls == []                      # 驳回不执行任何同步
+
+
+def test_connector_sync_quality_gate_no_stores(session, monkeypatch):
+    calls: list[dict] = []
+    import app.services.connector_sync as cs
+
+    monkeypatch.setattr(cs, "sync_platform", _fake_sync_platform(calls))
+    run = wf_svc.start_run(
+        session, wf_svc.WORKFLOW_CONNECTOR_SYNC,
+        params={"platform": "shopify"}, require_approval=True,
+    )
+    assert run["status"] == "failed"
+    assert "没有可同步的店铺" in run["result"]["error"]
+    assert calls == []
+
+
+def test_connector_sync_disabled_connector_fails_prepare(session):
+    # amazon 连接器默认未启用（CONNECTOR_AMAZON_ENABLED=false）
+    run = wf_svc.start_run(
+        session, wf_svc.WORKFLOW_CONNECTOR_SYNC,
+        params={"platform": "amazon"}, require_approval=True,
+    )
+    assert run["status"] == "failed"
+    assert "未启用" in run["result"]["error"]
+
+
+def test_connector_sync_unknown_platform_fails_prepare(session):
+    run = wf_svc.start_run(
+        session, wf_svc.WORKFLOW_CONNECTOR_SYNC,
+        params={"platform": "temu"}, require_approval=True,
+    )
+    assert run["status"] == "failed"
+    assert "未知平台" in run["result"]["error"]
+
+
+def test_connector_sync_single_store_param(session, monkeypatch):
+    _seed(session, products=1, reviews_each=0)
+    store_id = session.scalars(select(Store.id)).first()
+    calls: list[dict] = []
+    import app.services.connector_sync as cs
+
+    def fake_store(session_, store, platform, *, max_products=0):
+        calls.append({"store_id": store.id, "platform": platform, "max_products": max_products})
+        return {"upserted": 1, "failed": 0}
+
+    monkeypatch.setattr(cs, "sync_store", fake_store)
+    run = wf_svc.start_run(
+        session, wf_svc.WORKFLOW_CONNECTOR_SYNC,
+        params={"platform": "shopify", "store_id": store_id, "max_products": 5},
+        require_approval=True,
+    )
+    assert run["status"] == "pending_approval"
+    out = wf_svc.approve(session, run["id"])
+    assert out["status"] == "completed"
+    assert calls and calls[0]["store_id"] == store_id and calls[0]["max_products"] == 5
