@@ -1,4 +1,4 @@
-"""竞品雷达 AI 平台 — 统一配置（.env）。"""
+"""商擎 AI 平台 — 统一配置（.env）。"""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""竞品雷达 MCP stdio 服务。工具与 Agent 运行时共用 execute_tool。
+"""商擎 AI MCP stdio 服务。工具与 Agent 运行时共用 execute_tool。
 
 启动（在 llmlocal 目录）：python mcp_server.py
 帧格式：Content-Length 头 + JSON-RPC 2.0。

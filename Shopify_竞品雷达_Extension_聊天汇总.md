@@ -1,4 +1,4 @@
-# Shopify 竞品雷达 Extension 产品讨论汇总
+# 商擎AI Extension 产品讨论汇总
 
 > 汇总本次关于「Chrome 书签插件 → Shopify 竞品分析工具 → Extension + 本地 Companion App + HTML 报告」的讨论。
 >

@@ -1,4 +1,4 @@
-# 竞品雷达 · Web 端（本地 Agent 控制台）
+# 商擎AI · Web 端（本地 Agent 控制台）
 
 > 入口：`http://127.0.0.1:5559/static/mvp-demo.html`  
 > 代码：`llmlocal/static/mvp-demo.html` + `llmlocal/api/` + `llmlocal/app/`  

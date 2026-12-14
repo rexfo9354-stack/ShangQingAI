@@ -14,7 +14,7 @@ router = APIRouter()
 
 def agent_card() -> dict:
     return {
-        "name": "竞品雷达",
+        "name": "商擎AI",
         "description": "跨境竞品情报任务型 Agent：价格、评论、广告、选品、翻译。",
         "version": "0.1.1",
         "url": "http://127.0.0.1:5559/api/a2a",

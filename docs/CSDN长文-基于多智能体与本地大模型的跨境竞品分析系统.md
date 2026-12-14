@@ -66,7 +66,7 @@
 
 | # | 模块 | 干什么 | 入口 |
 |---|---|---|---|
-| 1 | **竞品雷达** | 竞品档案库：添加/发现竞品，域名聚类、平台识别、B2B 判定，监控列表 | Web P02 |
+| 1 | **商擎AI** | 竞品档案库：添加/发现竞品，域名聚类、平台识别、B2B 判定，监控列表 | Web P02 |
 | 2 | **一键采集（插件）** | Side Panel 上点一下，把当前商品页结构化入库（Shopify/Amazon/1688/Temu/AliExpress 五组平台识别） | Chrome 侧栏 |
 | 3 | **全店采集（爬虫）** | 服务端 Playwright/httpx 直接翻 Shopify `products.json` 全部分页，变体展开 | Web P01/P02 |
 | 4 | **广告创意采集（ATC）** | Google Ads Transparency 创意全量采集：私有 RPC + DOM 双通道，去重后关联商品 | 侧栏 + P04 |

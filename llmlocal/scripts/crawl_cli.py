@@ -1,4 +1,4 @@
-"""命令行工具：发现竞品 / 采集店铺 / 导入广告 / 运行分析。
+"""商擎AI 命令行工具：发现竞品 / 采集店铺 / 导入广告 / 运行分析。
 
 用法：
   python scripts/crawl_cli.py discover --market "laser engraver" --seeds xtool.com,acmer.com
@@ -76,7 +76,7 @@ def cmd_seed(args) -> None:
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="竞品雷达 CLI")
+    p = argparse.ArgumentParser(description="商擎AI CLI")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     d = sub.add_parser("discover", help="竞品发现")

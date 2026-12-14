@@ -1,4 +1,4 @@
-"""竞品雷达 AI 平台 · FastAPI 入口。
+"""商擎 AI 平台 · FastAPI 入口。
 
 启动：uvicorn api.main:app --host 127.0.0.1 --port 5559
 
