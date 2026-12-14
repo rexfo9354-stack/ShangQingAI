@@ -5,6 +5,8 @@
 > 竞品发现 → Shopify 全店数据 → 商品标准化 → 价格 → Reviews/VOC
 >         → Google Ads 快照 → 历史变化 → 商品关联 → AI 推理 → 市场机会
 
+![商擎AI 产品界面预览](assets/product-preview.jpg)
+
 ## 快速开始
 
 ```bash
@@ -124,12 +126,6 @@ llmlocal/
 ├── data/           llm.db / ads 导入目录
 └── docker-compose.yml / Dockerfile
 
-docs/
-├── README.md
-├── Web端-竞品雷达控制制.md
-├── 插件端-竞品雷达扩展.md
-├── 项目简历-竞品雷达.md
-└── 技术架构-竞品雷达.md
 ```
 
 ## V1→V5 落地状态
